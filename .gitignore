@@ -1,5 +1,6 @@
-client_brief.md
-kickoff_transcript.md
-ndr_events.jsonl
-problem_statement.md
-sample_conversations.jsonl
+# Sample files to ignore
+sample_docs/
+
+# Environment files
+.env
+.venv

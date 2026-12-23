@@ -1,0 +1,238 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+
+class Storage:
+    """Lightweight SQLite persistence for NDR cases, messages, opt-outs, and outbox jobs."""
+
+    def __init__(self, db_path: str = "ndr_rescue.db") -> None:
+        self.db_path = db_path
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS ndr_cases (
+                    ndr_id TEXT PRIMARY KEY,
+                    attempt_no INTEGER NOT NULL DEFAULT 1,
+                    reason_code TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    language TEXT,
+                    customer_name TEXT,
+                    customer_phone TEXT,
+                    address_line1 TEXT,
+                    human_takeover INTEGER NOT NULL DEFAULT 0,
+                    reminder_sent INTEGER NOT NULL DEFAULT 0,
+                    never_ordered_asked INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ndr_id TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    sanitized_text TEXT NOT NULL,
+                    display_text TEXT NOT NULL,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (ndr_id) REFERENCES ndr_cases(ndr_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS opt_outs (
+                    phone TEXT PRIMARY KEY,
+                    ndr_id TEXT NOT NULL,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+
+                CREATE TABLE IF NOT EXISTS outbox_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ndr_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    next_retry_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+
+    def upsert_case(
+        self,
+        *,
+        ndr_id: str,
+        attempt_no: int = 1,
+        reason_code: str,
+        state: str = "INITIATED",
+        language: str | None = None,
+        customer_name: str | None = None,
+        customer_phone: str | None = None,
+        address_line1: str | None = None,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO ndr_cases (
+                    ndr_id, attempt_no, reason_code, state, language,
+                    customer_name, customer_phone, address_line1
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(ndr_id) DO UPDATE SET
+                    attempt_no = excluded.attempt_no,
+                    state = excluded.state,
+                    language = COALESCE(excluded.language, ndr_cases.language),
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    ndr_id,
+                    attempt_no,
+                    reason_code,
+                    state,
+                    language,
+                    customer_name,
+                    customer_phone,
+                    address_line1,
+                ),
+            )
+
+    def get_case(self, ndr_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM ndr_cases WHERE ndr_id = ?", (ndr_id,)).fetchone()
+            return dict(row) if row else None
+
+    def list_cases(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM ndr_cases ORDER BY updated_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_case_state(
+        self,
+        ndr_id: str,
+        state: str,
+        *,
+        language: str | None = None,
+        reminder_sent: bool | None = None,
+        never_ordered_asked: bool | None = None,
+    ) -> None:
+        fields = ["state = ?", "updated_at = CURRENT_TIMESTAMP"]
+        params: list[Any] = [state]
+        if language is not None:
+            fields.append("language = ?")
+            params.append(language)
+        if reminder_sent is not None:
+            fields.append("reminder_sent = ?")
+            params.append(int(reminder_sent))
+        if never_ordered_asked is not None:
+            fields.append("never_ordered_asked = ?")
+            params.append(int(never_ordered_asked))
+        params.append(ndr_id)
+
+        with self._connect() as conn:
+            conn.execute(f"UPDATE ndr_cases SET {', '.join(fields)} WHERE ndr_id = ?", params)
+
+    def set_human_takeover(self, ndr_id: str, active: bool) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE ndr_cases SET human_takeover = ?, updated_at = CURRENT_TIMESTAMP WHERE ndr_id = ?",
+                (int(active), ndr_id),
+            )
+
+    def add_message(self, ndr_id: str, sender: str, sanitized_text: str, display_text: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO messages (ndr_id, sender, sanitized_text, display_text) VALUES (?, ?, ?, ?)",
+                (ndr_id, sender, sanitized_text, display_text),
+            )
+
+    def get_messages(self, ndr_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM messages WHERE ndr_id = ? ORDER BY id ASC", (ndr_id,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def record_opt_out(self, phone: str, ndr_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO opt_outs (phone, ndr_id) VALUES (?, ?)", (phone, ndr_id)
+            )
+
+    def is_phone_opted_out(self, phone: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute("SELECT 1 FROM opt_outs WHERE phone = ?", (phone,)).fetchone()
+            return row is not None
+
+    def enqueue_job(self, ndr_id: str, action: str, payload: dict[str, Any]) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO outbox_jobs (ndr_id, action, payload_json) VALUES (?, ?, ?)",
+                (ndr_id, action, json.dumps(payload)),
+            )
+            return int(cur.lastrowid)
+
+    def fetch_due_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM outbox_jobs
+                WHERE status = 'PENDING' AND datetime(next_retry_at) <= datetime('now')
+                ORDER BY id ASC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_job_done(self, job_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE outbox_jobs SET status = 'DONE' WHERE id = ?", (job_id,))
+
+    def mark_job_retry(self, job_id: int, attempts: int, error: str, max_attempts: int = 5) -> None:
+        status = "FAILED" if attempts >= max_attempts else "PENDING"
+        delay_seconds = min(2**attempts, 60)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE outbox_jobs
+                SET status = ?,
+                    attempts = ?,
+                    last_error = ?,
+                    next_retry_at = datetime('now', '+' || ? || ' seconds')
+                WHERE id = ?
+                """,
+                (status, attempts, error[:500], delay_seconds, job_id),
+            )
+
+    def get_kpis(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT state, COUNT(*) AS cnt FROM ndr_cases GROUP BY state"
+            ).fetchall()
+            counts = {r["state"]: r["cnt"] for r in rows}
+            total = sum(counts.values())
+            rescued = counts.get("RESCUED", 0)
+            return {
+                "total_cases": total,
+                "rescued": rescued,
+                "rto": counts.get("RTO", 0),
+                "opted_out": counts.get("OPTED_OUT", 0),
+                "escalated": counts.get("ESCALATED", 0),
+                "in_progress": counts.get("INITIATED", 0)
+                + counts.get("AWAITING_INPUT", 0)
+                + counts.get("VALIDATING", 0),
+                "rescue_rate_pct": round((rescued / total) * 100, 1) if total else 0.0,
+            }

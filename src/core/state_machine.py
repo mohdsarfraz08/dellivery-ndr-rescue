@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from enum import Enum
+from typing import Any
+
+
+class State(str, Enum):
+    INITIATED = "INITIATED"
+    AWAITING_INPUT = "AWAITING_INPUT"
+    VALIDATING = "VALIDATING"
+    RESCUED = "RESCUED"
+    RTO = "RTO"
+    OPTED_OUT = "OPTED_OUT"
+    ESCALATED = "ESCALATED"
+
+
+class ReasonCode(str, Enum):
+    CUSTOMER_NOT_REACHABLE = "CUSTOMER_NOT_REACHABLE"
+    FUTURE_DELIVERY_REQUESTED = "FUTURE_DELIVERY_REQUESTED"
+    ADDRESS_ISSUE = "ADDRESS_ISSUE"
+    COD_NOT_READY = "COD_NOT_READY"
+    CUSTOMER_REFUSED = "CUSTOMER_REFUSED"
+
+
+VALID_SLOTS = {"morning", "afternoon", "evening"}
+
+
+@dataclass
+class ExtractedIntent:
+    """Structured output contract returned by the LLM extractor."""
+
+    intent: str  # reschedule | update_address | prepaid_link | refuse | never_ordered | abuse | unclear
+    detected_language: str | None = None  # en | hi | hinglish | ta
+    preferred_date: str | None = None  # YYYY-MM-DD
+    preferred_slot: str | None = None  # morning | afternoon | evening
+    new_address: str | None = None
+    new_pincode: str | None = None
+    confidence: float = 0.0
+
+
+@dataclass
+class CaseContext:
+    ndr_id: str
+    attempt_no: int
+    reason_code: ReasonCode
+    state: State = State.INITIATED
+    language: str | None = None
+    reminder_sent: bool = False
+    never_ordered_asked: bool = False
+    pending_action: dict[str, Any] | None = None
+    history: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TransitionResult:
+    new_state: State
+    reply_key: str  # template key for the outbound message
+    tms_action: dict[str, Any] | None = None
+    reason: str | None = None
+
+
+def validate_delivery_date(raw_date: str | None, today: date | None = None) -> tuple[bool, str | None]:
+    """Enforce [today, today + 3 days] and strict Sunday ban."""
+    if not raw_date:
+        return False, "missing_date"
+    try:
+        target = date.fromisoformat(raw_date)
+    except ValueError:
+        return False, "invalid_date_format"
+
+    base = today or date.today()
+    if target < base or target > base + timedelta(days=3):
+        return False, "date_out_of_window"
+    if target.weekday() == 6:  # Sunday
+        return False, "sunday_not_allowed"
+    return True, None
+
+
+class NDRStateMachine:
+    """Deterministic state transitions for all 5 NDR reason codes."""
+
+    def handle_opt_out(self, ctx: CaseContext) -> TransitionResult:
+        ctx.state = State.OPTED_OUT
+        ctx.pending_action = {"action": "opt_out", "ndr_id": ctx.ndr_id}
+        return TransitionResult(
+            new_state=State.OPTED_OUT,
+            reply_key="opt_out_confirmed",
+            tms_action=ctx.pending_action,
+        )
+
+    def handle_timeout(self, ctx: CaseContext) -> TransitionResult:
+        if not ctx.reminder_sent:
+            ctx.reminder_sent = True
+            ctx.state = State.AWAITING_INPUT
+            return TransitionResult(new_state=State.AWAITING_INPUT, reply_key="reminder_nudge")
+        ctx.state = State.ESCALATED
+        return TransitionResult(
+            new_state=State.ESCALATED,
+            reply_key="escalate_no_reply",
+            reason="no_reply_after_reminder",
+        )
+
+    def process_intent(
+        self,
+        ctx: CaseContext,
+        extracted: ExtractedIntent,
+        *,
+        today: date | None = None,
+        pincode_serviceable: bool | None = None,
+    ) -> TransitionResult:
+        # Lock language on first customer reply
+        if ctx.language is None and extracted.detected_language:
+            ctx.language = extracted.detected_language
+
+        # Abuse: one polite closing message, then escalate
+        if extracted.intent == "abuse":
+            ctx.state = State.ESCALATED
+            return TransitionResult(
+                new_state=State.ESCALATED,
+                reply_key="escalate_abuse",
+                reason="abusive_language",
+            )
+
+        # Low confidence or unclear intent
+        if extracted.confidence < 0.6 or extracted.intent == "unclear":
+            ctx.state = State.ESCALATED
+            return TransitionResult(
+                new_state=State.ESCALATED,
+                reply_key="escalate_human",
+                reason="low_confidence",
+            )
+
+        # Refusal / Never ordered flow
+        if ctx.reason_code == ReasonCode.CUSTOMER_REFUSED or extracted.intent in {"refuse", "never_ordered"}:
+            if extracted.intent == "never_ordered" and not ctx.never_ordered_asked:
+                ctx.never_ordered_asked = True
+                ctx.state = State.AWAITING_INPUT
+                return TransitionResult(new_state=State.AWAITING_INPUT, reply_key="ask_family_member")
+            ctx.state = State.RTO
+            ctx.pending_action = {"action": "mark_rto", "ndr_id": ctx.ndr_id}
+            return TransitionResult(
+                new_state=State.RTO,
+                reply_key="rto_confirmed",
+                tms_action=ctx.pending_action,
+            )
+
+        # Address issue flow
+        if ctx.reason_code == ReasonCode.ADDRESS_ISSUE or extracted.intent == "update_address":
+            if not extracted.new_address or not extracted.new_pincode:
+                ctx.state = State.AWAITING_INPUT
+                return TransitionResult(new_state=State.AWAITING_INPUT, reply_key="ask_address_details")
+            if pincode_serviceable is None:
+                ctx.state = State.VALIDATING
+                return TransitionResult(
+                    new_state=State.VALIDATING,
+                    reply_key="checking_pincode",
+                    tms_action={"action": "pincode_check", "pincode": extracted.new_pincode},
+                )
+            if not pincode_serviceable:
+                ctx.state = State.ESCALATED
+                return TransitionResult(
+                    new_state=State.ESCALATED,
+                    reply_key="escalate_unserviceable_pincode",
+                    reason="unserviceable_pincode",
+                )
+            ctx.state = State.RESCUED
+            ctx.pending_action = {
+                "action": "update_address",
+                "ndr_id": ctx.ndr_id,
+                "address": extracted.new_address,
+                "pincode": extracted.new_pincode,
+            }
+            return TransitionResult(
+                new_state=State.RESCUED,
+                reply_key="address_updated",
+                tms_action=ctx.pending_action,
+            )
+
+        # COD not ready -> prepaid link option
+        if ctx.reason_code == ReasonCode.COD_NOT_READY and extracted.intent == "prepaid_link":
+            ctx.state = State.RESCUED
+            ctx.pending_action = {"action": "send_prepaid_link", "ndr_id": ctx.ndr_id}
+            return TransitionResult(
+                new_state=State.RESCUED,
+                reply_key="prepaid_link_sent",
+                tms_action=ctx.pending_action,
+            )
+
+        # Default reschedule flow (CUSTOMER_NOT_REACHABLE, FUTURE_DELIVERY_REQUESTED, COD_NOT_READY reschedule)
+        ok, err = validate_delivery_date(extracted.preferred_date, today=today)
+        if not ok:
+            ctx.state = State.AWAITING_INPUT
+            return TransitionResult(new_state=State.AWAITING_INPUT, reply_key=f"ask_valid_date_{err}")
+
+        slot = (extracted.preferred_slot or "").lower()
+        if slot not in VALID_SLOTS:
+            ctx.state = State.AWAITING_INPUT
+            return TransitionResult(new_state=State.AWAITING_INPUT, reply_key="ask_valid_slot")
+
+        ctx.state = State.RESCUED
+        ctx.pending_action = {
+            "action": "reschedule",
+            "ndr_id": ctx.ndr_id,
+            "delivery_date": extracted.preferred_date,
+            "slot": slot,
+        }
+        return TransitionResult(
+            new_state=State.RESCUED,
+            reply_key="reschedule_confirmed",
+            tms_action=ctx.pending_action,
+        )

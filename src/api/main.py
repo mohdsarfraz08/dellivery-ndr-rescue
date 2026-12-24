@@ -1,4 +1,5 @@
 from __future__ import annotations
+from dotenv import load_dotenv
 
 import os
 from typing import Any
@@ -13,6 +14,7 @@ from core.policy_guard import PolicyGuard
 from core.state_machine import CaseContext, NDRStateMachine, ReasonCode, State
 from db.storage import Storage
 
+load_dotenv()
 app = FastAPI(title="Dellivery NDR Rescue API", version="0.1.0")
 
 app.add_middleware(

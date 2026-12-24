@@ -44,7 +44,7 @@ class OutboxWorker:
                 await self._dispatch(action, ndr_id, payload)
                 self.storage.mark_job_done(job_id)
                 succeeded += 1
-            except Exception as exc:
+            except (RuntimeError, ValueError, KeyError, OSError) as exc:
                 logger.warning("Outbox job %s (%s) failed on attempt %s: %s", job_id, action, attempts, exc)
                 self.storage.mark_job_retry(job_id, attempts, str(exc), max_attempts=self.max_attempts)
 

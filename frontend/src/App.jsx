@@ -58,9 +58,34 @@ export default function App() {
   }
 
   useEffect(() => {
-    loadOverview()
-    const timer = setInterval(loadOverview, 5000)
-    return () => clearInterval(timer)
+    let ignore = false
+
+    const fetchOverview = async () => {
+      try {
+        const [kpiRes, caseRes] = await Promise.all([
+          fetch(`${API_BASE}/kpis`),
+          fetch(`${API_BASE}/cases`),
+        ])
+        if (!kpiRes.ok || !caseRes.ok) throw new Error('API unreachable')
+        const [kpiData, caseData] = await Promise.all([kpiRes.json(), caseRes.json()])
+        if (!ignore) {
+          setKpis(kpiData)
+          setCases(caseData)
+          setError('')
+        }
+      } catch {
+        if (!ignore) {
+          setError('Cannot reach FastAPI at http://127.0.0.1:8000')
+        }
+      }
+    }
+
+    fetchOverview()
+    const timer = setInterval(fetchOverview, 5000)
+    return () => {
+      ignore = true
+      clearInterval(timer)
+    }
   }, [])
 
   return (

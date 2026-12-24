@@ -1,9 +1,9 @@
 from __future__ import annotations
-from dotenv import load_dotenv
 
 import os
 from typing import Any
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel

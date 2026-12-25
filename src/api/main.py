@@ -1,28 +1,31 @@
 from __future__ import annotations
 
-import os
 import asyncio
+import json
+import logging
+import os
 from contextlib import asynccontextmanager
-from datetime import date
+from pathlib import Path
 from typing import Any
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
 from fastapi.staticfiles import StaticFiles
-from pathlib import Path
+from pydantic import BaseModel
 
 from adapters.llm_client import GeminiIntentExtractor, extract_rule_based
+from adapters.poller import NDRPoller
+from adapters.tms_client import TMSClient
+from core.outbox_worker import OutboxWorker
 from core.pii_redactor import PIIRedactor
 from core.policy_guard import PolicyGuard
 from core.state_machine import CaseContext, NDRStateMachine, ReasonCode, State
 from db.storage import Storage
-from adapters.tms_client import TMSClient
-from adapters.poller import NDRPoller
-from core.outbox_worker import OutboxWorker
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 storage = Storage(os.getenv("DB_PATH", "ndr_rescue.db"))
 
 @asynccontextmanager
@@ -59,12 +62,11 @@ async def lifespan(app: FastAPI):
 
 
 async def _poll_forever(poller: NDRPoller) -> None:
-    import asyncio
     while True:
         try:
             await poller.poll_once()
-        except Exception:
-            pass
+        except (httpx.HTTPError, RuntimeError, OSError) as exc:
+            logger.warning("TMS poll failed: %s", exc)
         await asyncio.sleep(float(os.getenv("TMS_POLL_INTERVAL_SECONDS", "30")))
 
 
@@ -81,8 +83,13 @@ app.add_middleware(
 redactor = PIIRedactor()
 state_machine = NDRStateMachine()
 llm_extractor = GeminiIntentExtractor()
+_eval_clients: dict[str, TMSClient] = {}
 
 _REPLY_TEMPLATES: dict[str, str] = {
+    "confirm_reschedule": "Please confirm: should we reschedule this delivery for the requested date and slot?",
+    "confirm_address": "Please confirm the corrected address and pincode before I update the shipment.",
+    "confirm_prepaid": "Please confirm that you want to switch this shipment to prepaid.",
+    "confirm_rto": "Please confirm that you want to return this shipment.",
     "opt_out_confirmed": "You have been opted out of further delivery messages. Thank you.",
     "reminder_nudge": "Hi, please reply with your preferred delivery date (within 3 days, excluding Sunday) and slot (morning/afternoon/evening).",
     "escalate_no_reply": "We didn't hear back, so a support agent from our team will reach out shortly.",
@@ -121,17 +128,12 @@ class TakeoverPayload(BaseModel):
 
 
 class EvalConversationPayload(BaseModel):
-    ndr_id: str
-    awb: str | None = None
-    reason_code: str = "CUSTOMER_NOT_REACHABLE"
-    attempt_no: int = 1
-    customer_name: str | None = None
-    customer_phone: str | None = None
-    address_line1: str | None = None
+    awb: str
+    tms_api_key: str
 
 
 class EvalMessagePayload(BaseModel):
-    message: str
+    text: str
 
 @app.get("/")
 def root() -> dict[str, str]:
@@ -177,17 +179,43 @@ def _eval_enabled() -> bool:
 async def create_eval_conversation(payload: EvalConversationPayload) -> dict[str, Any]:
     if not _eval_enabled():
         raise HTTPException(status_code=404, detail="Not found")
-    storage.upsert_case(
-        ndr_id=payload.ndr_id,
-        attempt_no=payload.attempt_no,
-        reason_code=payload.reason_code,
-        state=State.AWAITING_INPUT.value,
-        customer_name=payload.customer_name,
-        customer_phone=payload.customer_phone,
-        address_line1=payload.address_line1,
-        awb=payload.awb,
+
+    client = TMSClient(
+        os.getenv("TMS_BASE_URL", "https://d2fx6o52qv8n2b.cloudfront.net"),
+        payload.tms_api_key,
     )
-    return {"id": payload.ndr_id, "ndr_id": payload.ndr_id, "state": State.AWAITING_INPUT.value}
+    try:
+        ndr = await client.fetch_ndr_by_awb(payload.awb)
+    except RuntimeError as exc:
+        await client.close()
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    ndr_id = str(ndr["ndr_id"])
+    attempt_no = int(ndr.get("attempt_no", 1))
+    reason_code = str(ndr.get("reason_code", "CUSTOMER_NOT_REACHABLE"))
+    customer = ndr.get("customer")
+    address = ndr.get("address")
+    storage.upsert_case(
+        ndr_id=ndr_id,
+        awb=payload.awb,
+        attempt_no=attempt_no,
+        reason_code=reason_code,
+        state=State.AWAITING_INPUT.value,
+        customer_name=customer.get("name") if isinstance(customer, dict) else None,
+        customer_phone=customer.get("phone") if isinstance(customer, dict) else None,
+        address_line1=address.get("line1") if isinstance(address, dict) else None,
+    )
+    _eval_clients[ndr_id] = client
+
+    opening = {
+        "CUSTOMER_NOT_REACHABLE": "Could we reschedule this delivery? Please share a date and slot.",
+        "FUTURE_DELIVERY_REQUESTED": "Please confirm a preferred delivery date and slot.",
+        "ADDRESS_ISSUE": "Please share the complete house number, landmark, city, and 6-digit pincode.",
+        "COD_NOT_READY": "Would you like to switch this order to prepaid?",
+        "CUSTOMER_REFUSED": "Would you still like the shipment to be delivered?",
+    }.get(reason_code, "How would you like us to help with this delivery?")
+    storage.add_message(ndr_id, "bot", opening, opening)
+    return {"conversation_id": ndr_id, "messages": [{"text": opening}]}
 
 
 @app.post("/api/eval/conversations/{conversation_id}/messages")
@@ -197,14 +225,91 @@ async def send_eval_message(conversation_id: str, payload: EvalMessagePayload) -
     case = storage.get_case(conversation_id)
     if not case:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    return await chat_webhook(
-        ChatWebhookPayload(
-            ndr_id=conversation_id,
-            message=payload.message,
-            attempt_no=int(case["attempt_no"]),
-            reason_code=str(case["reason_code"]),
-        )
+    client = _eval_clients.get(conversation_id)
+    if client is None:
+        raise HTTPException(status_code=404, detail="TMS session not found")
+
+    text = payload.text
+    if PolicyGuard.is_opt_out(text):
+        storage.update_case_state(conversation_id, State.OPTED_OUT.value)
+        reply = _REPLY_TEMPLATES["opt_out_confirmed"]
+        storage.add_message(conversation_id, "customer", text, text)
+        storage.add_message(conversation_id, "bot", reply, reply)
+        if case.get("awb"):
+            await client.opt_out(str(case["awb"]))
+        return {"messages": [{"text": reply}]}
+
+    if case["state"] in {State.RESCUED.value, State.RTO.value, State.OPTED_OUT.value}:
+        return {"messages": [{"text": "This shipment has already been resolved."}]}
+
+    ctx = CaseContext(
+        ndr_id=conversation_id,
+        attempt_no=int(case["attempt_no"]),
+        reason_code=ReasonCode(case["reason_code"]),
+        state=State(case["state"]),
+        language=case.get("language"),
+        reminder_sent=bool(case.get("reminder_sent")),
+        never_ordered_asked=bool(case.get("never_ordered_asked")),
+        pending_action=json.loads(case["pending_action_json"]) if case.get("pending_action_json") else None,
     )
+    redacted = redactor.redact(
+        text,
+        known_name=case.get("customer_name"),
+        known_phone=case.get("customer_phone"),
+        known_address=case.get("address_line1"),
+    )
+    storage.add_message(conversation_id, "customer", redacted.sanitized_text, text)
+
+    try:
+        extracted = await llm_extractor.extract(redacted.sanitized_text, reason_code=ctx.reason_code.value)
+    except (httpx.HTTPError, RuntimeError, KeyError, json.JSONDecodeError):
+        extracted = extract_rule_based(redacted.sanitized_text)
+    if extracted.new_address:
+        extracted.new_address = redacted.rehydrate(extracted.new_address)
+    if extracted.new_pincode:
+        extracted.new_pincode = redacted.rehydrate(extracted.new_pincode)
+
+    transition = state_machine.process_intent(ctx, extracted)
+    if transition.tms_action and transition.tms_action.get("action") == "pincode_check":
+        try:
+            pincode_result = await client.check_pincode(str(extracted.new_pincode))
+            serviceable = bool(pincode_result.get("serviceable", False))
+        except (httpx.HTTPError, RuntimeError):
+            serviceable = False
+        transition = state_machine.process_intent(ctx, extracted, pincode_serviceable=serviceable)
+
+    if transition.tms_action:
+        action = transition.tms_action
+        awb = str(case["awb"])
+        if action["action"] == "reschedule":
+            await client.reschedule(awb, str(action["delivery_date"]), str(action["slot"]))
+        elif action["action"] == "update_address":
+            await client.update_address(
+                awb,
+                str(action["address"]),
+                str(action["pincode"]),
+                landmark=str(action.get("landmark", "")),
+                city=str(action.get("city", "")),
+            )
+        elif action["action"] == "send_prepaid_link":
+            await client.send_prepaid_link(awb)
+        elif action["action"] == "mark_rto":
+            await client.mark_rto(awb)
+        storage.mark_job_done(storage.enqueue_job(conversation_id, action["action"], action))
+        storage.mark_case_outcome(conversation_id, action["action"])
+
+    storage.update_case_state(
+        conversation_id,
+        transition.new_state.value,
+        language=ctx.language,
+        reminder_sent=ctx.reminder_sent,
+        never_ordered_asked=ctx.never_ordered_asked,
+        pending_action=ctx.pending_action,
+        clear_pending_action=ctx.pending_action is None,
+    )
+    raw_reply = _REPLY_TEMPLATES.get(transition.reply_key, _REPLY_TEMPLATES["safe_fallback"])
+    storage.add_message(conversation_id, "bot", raw_reply, raw_reply)
+    return {"messages": [{"text": raw_reply}]}
 
 
 @app.post("/webhook/chat")
@@ -252,6 +357,7 @@ async def chat_webhook(payload: ChatWebhookPayload) -> dict[str, Any]:
         language=case.get("language"),
         reminder_sent=bool(case.get("reminder_sent")),
         never_ordered_asked=bool(case.get("never_ordered_asked")),
+        pending_action=json.loads(case["pending_action_json"]) if case.get("pending_action_json") else None,
     )
 
     # 4. Pre-LLM deterministic STOP / opt-out check (₹0 AI cost)
@@ -261,7 +367,11 @@ async def chat_webhook(payload: ChatWebhookPayload) -> dict[str, Any]:
         if phone:
             storage.record_opt_out(phone, payload.ndr_id)
         storage.update_case_state(payload.ndr_id, transition.new_state.value)
-        storage.enqueue_job(payload.ndr_id, "opt_out", {"ndr_id": payload.ndr_id, "phone": phone})
+        storage.enqueue_job(
+            payload.ndr_id,
+            "opt_out",
+            {"ndr_id": payload.ndr_id, "phone": phone, "awb": case.get("awb") or payload.awb},
+        )
         reply = _REPLY_TEMPLATES[transition.reply_key]
         storage.add_message(payload.ndr_id, "bot", reply, reply)
         return {"ndr_id": payload.ndr_id, "state": transition.new_state.value, "reply": reply}
@@ -272,7 +382,7 @@ async def chat_webhook(payload: ChatWebhookPayload) -> dict[str, Any]:
             redacted.sanitized_text,
             reason_code=ctx.reason_code.value,
         )
-    except Exception:
+    except (httpx.HTTPError, RuntimeError, KeyError, json.JSONDecodeError):
         extracted = extract_rule_based(redacted.sanitized_text)
     if extracted.new_address:
         extracted.new_address = redacted.rehydrate(extracted.new_address)
@@ -281,6 +391,21 @@ async def chat_webhook(payload: ChatWebhookPayload) -> dict[str, Any]:
 
     # 6. Deterministic state transition
     transition = state_machine.process_intent(ctx, extracted)
+    if transition.tms_action and transition.tms_action.get("action") == "pincode_check":
+        try:
+            tms = getattr(app.state, "tms_client", None)
+            if tms is not None:
+                pincode_result = await tms.check_pincode(str(extracted.new_pincode))
+                serviceable = bool(pincode_result.get("serviceable", False))
+            else:
+                serviceable = False
+        except (httpx.HTTPError, RuntimeError):
+            serviceable = False
+        transition = state_machine.process_intent(
+            ctx,
+            extracted,
+            pincode_serviceable=serviceable,
+        )
     persisted_state = transition.new_state
     if transition.tms_action and transition.tms_action.get("action") not in {"pincode_check"}:
         persisted_state = State.WRITE_PENDING
@@ -290,6 +415,8 @@ async def chat_webhook(payload: ChatWebhookPayload) -> dict[str, Any]:
         language=ctx.language,
         reminder_sent=ctx.reminder_sent,
         never_ordered_asked=ctx.never_ordered_asked,
+        pending_action=ctx.pending_action,
+        clear_pending_action=ctx.pending_action is None,
     )
 
     if transition.tms_action:

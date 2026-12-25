@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -88,11 +88,18 @@ class Storage:
                 "ON outbox_jobs(ndr_id, action, idempotency_key) "
                 "WHERE action = 'reschedule'"
             )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_reschedule_ndr_attempt "
+                "ON outbox_jobs(ndr_id, action, json_extract(payload_json, '$.attempt_no')) "
+                "WHERE action = 'reschedule'"
+            )
             existing_case_columns = {
                 row["name"] for row in conn.execute("PRAGMA table_info(ndr_cases)").fetchall()
             }
             if "awb" not in existing_case_columns:
                 conn.execute("ALTER TABLE ndr_cases ADD COLUMN awb TEXT")
+            if "pending_action_json" not in existing_case_columns:
+                conn.execute("ALTER TABLE ndr_cases ADD COLUMN pending_action_json TEXT")
 
     def upsert_case(
         self,
@@ -155,6 +162,8 @@ class Storage:
         language: str | None = None,
         reminder_sent: bool | None = None,
         never_ordered_asked: bool | None = None,
+        pending_action: dict[str, Any] | None = None,
+        clear_pending_action: bool = False,
     ) -> None:
         fields = ["state = ?", "updated_at = CURRENT_TIMESTAMP"]
         params: list[Any] = [state]
@@ -167,6 +176,11 @@ class Storage:
         if never_ordered_asked is not None:
             fields.append("never_ordered_asked = ?")
             params.append(int(never_ordered_asked))
+        if pending_action is not None:
+            fields.append("pending_action_json = ?")
+            params.append(json.dumps(pending_action))
+        elif clear_pending_action:
+            fields.append("pending_action_json = NULL")
         params.append(ndr_id)
 
         with self._connect() as conn:

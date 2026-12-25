@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 
@@ -13,11 +13,13 @@ _SYSTEM_PROMPT = """You are an NDR intent extractor for an Indian courier.
 Input text has PII redacted as [NAME], [PHONE], [ADDRESS], [PINCODE_1].
 Return ONLY valid JSON with these exact keys:
 {
-  "intent": "reschedule|update_address|prepaid_link|refuse|never_ordered|abuse|unclear",
+  "intent": "reschedule|update_address|prepaid_link|refuse|never_ordered|accept_delivery|confirm|deny|abuse|unclear",
   "detected_language": "en|hi|hinglish|ta",
   "preferred_date": "YYYY-MM-DD or null",
   "preferred_slot": "morning|afternoon|evening or null",
   "new_address": "string or null",
+  "new_landmark": "string or null",
+  "new_city": "string or null",
   "new_pincode": "string or null",
   "confidence": 0.0
 }
@@ -84,6 +86,8 @@ class GeminiIntentExtractor:
             preferred_date=parsed.get("preferred_date"),
             preferred_slot=parsed.get("preferred_slot"),
             new_address=parsed.get("new_address"),
+            new_landmark=parsed.get("new_landmark"),
+            new_city=parsed.get("new_city"),
             new_pincode=parsed.get("new_pincode"),
             confidence=float(parsed.get("confidence", 0.0)),
         )
@@ -92,12 +96,16 @@ class GeminiIntentExtractor:
 def extract_rule_based(message: str) -> ExtractedIntent:
     text = message.lower()
     intent = "unclear"
-    if re.search(r"\b(refund|discount|cashback)\b", text):
+    if re.search(r"\b(yes|haan|ha|haanji|sahi|correct)\b", text) and len(text.split()) <= 8:
+        intent = "confirm"
+    elif re.search(r"\b(refund|discount|cashback)\b", text):
         intent = "unclear"
     elif re.search(r"\babuse|fight|idiot|stupid\b", text):
         intent = "abuse"
     elif re.search(r"\bnever ordered|cancel parcel|don't want\b", text):
         intent = "never_ordered"
+    elif re.search(r"\b(?:want|wants|still want|deliver|delivery)\b.*\b(?:deliver|delivery|yes|want)\b", text):
+        intent = "accept_delivery"
     elif re.search(r"\baddress|house|flat|landmark|pincode\b", text):
         intent = "update_address"
     elif re.search(r"\bprepaid|pay now|payment link\b", text):
@@ -106,15 +114,41 @@ def extract_rule_based(message: str) -> ExtractedIntent:
         intent = "reschedule"
 
     date_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", text)
+    preferred_date = date_match.group(1) if date_match else None
+    if preferred_date is None:
+        today_ist = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+        if re.search(r"\btomorrow\b|कल\b", text):
+            preferred_date = (today_ist + timedelta(days=1)).isoformat()
+        elif re.search(r"\b(?:day after tomorrow|parso|परसों)\b", text):
+            preferred_date = (today_ist + timedelta(days=2)).isoformat()
+        elif re.search(r"\btoday\b|आज\b", text):
+            preferred_date = today_ist.isoformat()
     slot_match = next((slot for slot in ("morning", "afternoon", "evening") if slot in text), None)
+    if slot_match is None:
+        if re.search(r"subah|सुबह|morning", text):
+            slot_match = "morning"
+        elif re.search(r"shaam|शाम|evening", text):
+            slot_match = "evening"
+        elif re.search(r"dopahar|दोपहर|afternoon", text):
+            slot_match = "afternoon"
     pincode_match = re.search(r"\b([1-9]\d{5})\b", text)
-    address_match = re.search(r"(?:house|flat|h\s*no|landmark)\s*[^,]*", text, re.I)
+    address_match = re.search(
+        r"(?:(?:house|flat|h\s*no\.?|house\s*no\.?|number)\s*[^,\n]+)(?:,\s*[^,\n]+){0,3}",
+        message,
+        re.IGNORECASE,
+    )
+    landmark_match = re.search(
+        r"(?:near|landmark|ke\s+paas|के\s+पास)\s+([^,\n]+)",
+        message,
+        re.IGNORECASE,
+    )
     return ExtractedIntent(
         intent=intent,
         detected_language="ta" if re.search(r"[அ-ஹ]", message) else "hi" if re.search(r"[ऀ-ॿ]", message) else "en",
-        preferred_date=date_match.group(1) if date_match else None,
+        preferred_date=preferred_date,
         preferred_slot=slot_match,
         new_address=address_match.group(0).strip() if address_match else None,
+        new_landmark=landmark_match.group(1).strip() if landmark_match else None,
         new_pincode=pincode_match.group(1) if pincode_match else None,
         confidence=0.8 if intent != "unclear" else 0.5,
     )

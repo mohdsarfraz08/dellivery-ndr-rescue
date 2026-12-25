@@ -67,6 +67,8 @@ class OutboxWorker:
                 awb,
                 str(payload["address"]),
                 str(payload["pincode"]),
+                landmark=str(payload.get("landmark", "")),
+                city=str(payload.get("city", "Gurugram")),
             )
         elif action == "send_prepaid_link":
             await self.tms_client.send_prepaid_link(awb)

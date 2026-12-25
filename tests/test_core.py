@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import gc
+import os
+import tempfile
 from datetime import date
 
+import httpx
 import pytest
+from fastapi.testclient import TestClient
 
+from adapters.llm_client import extract_rule_based
 from adapters.tms_client import TMSClient, build_idempotency_key
 from core.pii_redactor import PIIRedactor
 from core.policy_guard import PolicyGuard
@@ -15,6 +21,7 @@ from core.state_machine import (
     State,
     validate_delivery_date,
 )
+from db.storage import Storage
 
 
 def test_pii_redaction_and_rehydration():
@@ -85,11 +92,12 @@ def test_state_machine_reschedule_happy_path():
     )
 
     res = sm.process_intent(ctx, extracted, today=date(2026, 12, 23))
-    assert res.new_state == State.RESCUED
+    assert res.new_state == State.AWAITING_CONFIRM
     assert ctx.language == "hinglish"
-    assert res.tms_action == {
+    assert ctx.pending_action == {
         "action": "reschedule",
         "ndr_id": "NDR-101",
+        "attempt_no": 1,
         "delivery_date": "2026-12-24",
         "slot": "morning",
     }
@@ -138,3 +146,190 @@ async def test_tms_client_uses_sandbox_bearer_auth_and_v1_routes():
         assert client._client.headers["Authorization"] == "Bearer test-key"
     finally:
         await client.close()
+
+
+def test_rule_fallback_reads_tomorrow_and_full_address():
+    tomorrow = extract_rule_based("Deliver tomorrow in the evening")
+    assert tomorrow.intent == "reschedule"
+    assert tomorrow.preferred_slot == "evening"
+    assert tomorrow.preferred_date is not None
+
+    address = extract_rule_based(
+        "Flat 302, Shanti Apartments, Sector 21, near SBI ATM, pincode 560038"
+    )
+    assert address.intent == "update_address"
+    assert address.new_address
+    assert address.new_landmark
+    assert address.new_pincode == "560038"
+
+
+def test_duplicate_message_enqueues_only_one_reschedule():
+    fd, db_path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    try:
+        storage = Storage(db_path)
+        payload = {
+            "action": "reschedule",
+            "ndr_id": "NDR-1",
+            "attempt_no": 1,
+            "delivery_date": "2026-12-26",
+            "slot": "morning",
+        }
+        first = storage.enqueue_job("NDR-1", "reschedule", payload)
+        duplicate = storage.enqueue_job("NDR-1", "reschedule", payload)
+        assert first == duplicate
+        assert len(storage.fetch_due_jobs(limit=20)) == 1
+    finally:
+        gc.collect()
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.unlink(db_path + suffix)
+            except FileNotFoundError:
+                pass
+
+
+@pytest.mark.asyncio
+async def test_lost_tms_response_retries_with_same_idempotency_key():
+    requests: list[dict[str, str]] = []
+
+    async def handler(request):
+        requests.append(dict(request.headers))
+        if len(requests) == 1:
+            return httpx.Response(500, request=request)
+        return httpx.Response(200, json={"status": "ok"}, request=request)
+
+    transport = httpx.MockTransport(handler)
+    client = TMSClient("https://sandbox.example", "test-key", max_retries=2)
+    await client._client.aclose()
+    client._client = httpx.AsyncClient(
+        base_url=client.base_url,
+        transport=transport,
+        headers={"Authorization": "Bearer test-key", "Content-Type": "application/json"},
+    )
+    try:
+        await client.reschedule("DLV1", "2026-12-26", "morning")
+        assert len(requests) == 2
+        assert requests[0]["idempotency-key"] == requests[1]["idempotency-key"]
+    finally:
+        await client.close()
+
+
+def test_eval_endpoint_shapes(monkeypatch):
+    monkeypatch.setenv("EVAL_ENDPOINTS_ENABLED", "true")
+
+    async def fake_fetch_ndr_by_awb(self, awb):
+        return {
+            "ndr_id": "NDR-EVAL-1",
+            "awb": awb,
+            "attempt_no": 1,
+            "reason_code": "CUSTOMER_NOT_REACHABLE",
+            "customer": {"name": "Test Customer", "phone": "9876543210"},
+            "address": {"line1": "Test address"},
+        }
+
+    async def fake_close(self):
+        return None
+
+    monkeypatch.setattr(TMSClient, "fetch_ndr_by_awb", fake_fetch_ndr_by_awb)
+    monkeypatch.setattr(TMSClient, "close", fake_close)
+
+    from api.main import app
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/eval/conversations",
+            json={"awb": "DLV-EVAL-1", "tms_api_key": "test-key"},
+        )
+        assert created.status_code == 200
+        body = created.json()
+        assert set(body) == {"conversation_id", "messages"}
+        assert set(body["messages"][0]) == {"text"}
+
+        sent = client.post(
+            "/api/eval/conversations/NDR-EVAL-1/messages",
+            json={"text": "Please help"},
+        )
+        assert sent.status_code == 200
+        assert set(sent.json()) == {"messages"}
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "STOP",
+        "stop bhejna band karo",
+        "band karo",
+        "unsubscribe",
+        "message mat bhejo",
+    ],
+)
+def test_stop_samples_are_immediate_opt_out(message: str):
+    assert PolicyGuard.is_opt_out(message) is True
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["please stop by tomorrow", "कल से बंद कर देना", "tomorrow please stop"],
+)
+def test_stop_scheduling_phrase_is_not_opt_out(message: str):
+    assert PolicyGuard.is_opt_out(message) is False
+
+
+def test_reschedule_requires_confirmation_before_action():
+    sm = NDRStateMachine()
+    ctx = CaseContext(ndr_id="NDR-1", attempt_no=1, reason_code=ReasonCode.CUSTOMER_NOT_REACHABLE)
+    extracted = ExtractedIntent(
+        intent="reschedule",
+        preferred_date="2026-12-26",
+        preferred_slot="morning",
+        confidence=0.95,
+    )
+    res = sm.process_intent(ctx, extracted, today=date(2026, 12, 24))
+    assert res.new_state == State.AWAITING_CONFIRM
+    assert res.tms_action is None
+    assert ctx.pending_action["action"] == "reschedule"
+
+
+def test_confirm_runs_pending_reschedule_once_per_attempt():
+    sm = NDRStateMachine()
+    ctx = CaseContext(ndr_id="NDR-1", attempt_no=1, reason_code=ReasonCode.CUSTOMER_NOT_REACHABLE)
+    ctx.state = State.AWAITING_CONFIRM
+    ctx.pending_action = {
+        "action": "reschedule",
+        "ndr_id": "NDR-1",
+        "attempt_no": 1,
+        "delivery_date": "2026-12-26",
+        "slot": "morning",
+    }
+    res = sm.process_intent(ctx, ExtractedIntent(intent="confirm", confidence=0.95))
+    assert res.new_state == State.WRITE_PENDING
+    assert res.tms_action["action"] == "reschedule"
+
+
+def test_second_delivery_attempt_is_a_new_reschedule_pair():
+    sm = NDRStateMachine()
+    ctx = CaseContext(ndr_id="NDR-1", attempt_no=2, reason_code=ReasonCode.CUSTOMER_NOT_REACHABLE)
+    extracted = ExtractedIntent(
+        intent="reschedule",
+        preferred_date="2026-12-26",
+        preferred_slot="evening",
+        confidence=0.95,
+    )
+    res = sm.process_intent(ctx, extracted, today=date(2026, 12, 24))
+    assert res.new_state == State.AWAITING_CONFIRM
+    assert ctx.pending_action["attempt_no"] == 2
+
+
+def test_rejected_pincode_keeps_address_flow_open():
+    sm = NDRStateMachine()
+    ctx = CaseContext(ndr_id="NDR-2", attempt_no=1, reason_code=ReasonCode.ADDRESS_ISSUE)
+    extracted = ExtractedIntent(
+        intent="update_address",
+        new_address="Flat 302",
+        new_landmark="SBI ATM",
+        new_pincode="560038",
+        confidence=0.95,
+    )
+    res = sm.process_intent(ctx, extracted, pincode_serviceable=False)
+    assert res.new_state == State.AWAITING_INPUT
+    assert res.reply_key == "escalate_unserviceable_pincode" or res.reply_key == "ask_address_details"

@@ -55,8 +55,7 @@ class TMSClient:
         timeout_seconds: float = 10.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
-        if self.base_url.endswith("/v1"):
-            self.base_url = self.base_url[:-3]
+        self.base_url = self.base_url.removesuffix("/v1")
         self.api_key = api_key
         self.rate_limiter = rate_limiter or TokenBucketRateLimiter(rate_per_minute=25, burst=5)
         self.max_retries = max_retries
@@ -133,6 +132,17 @@ class TMSClient:
             params={"status": "open", "page": page, "per_page": page_size},
         )
 
+    async def fetch_ndr_by_awb(self, awb: str) -> dict[str, Any]:
+        data = await self._request_with_retry(
+            "GET",
+            "/v1/ndr",
+            params={"status": "open", "awb": awb, "page": 1, "per_page": 50},
+        )
+        items = data.get("data", data.get("items", []))
+        if not items:
+            raise RuntimeError(f"No open NDR found for AWB {awb}")
+        return items[0]
+
     async def fetch_shipment(self, awb: str) -> dict[str, Any]:
         return await self._request_with_retry("GET", f"/v1/shipments/{awb}")
 
@@ -157,7 +167,12 @@ class TMSClient:
         landmark: str = "",
         city: str = "Gurugram",
     ) -> dict[str, Any]:
-        payload = {"line1": address, "landmark": landmark, "city": city, "pincode": pincode}
+        payload = {
+            "line1": address,
+            "landmark": landmark,
+            "city": city or "Gurugram",
+            "pincode": pincode,
+        }
         key = build_idempotency_key(awb, "update_address", payload)
         return await self._request_with_retry(
             "POST", f"/v1/shipments/{awb}/address", json_body=payload, idempotency_key=key

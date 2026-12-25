@@ -396,3 +396,42 @@ def test_reschedule_slot_is_reserved_before_write():
                 os.unlink(db_path + suffix)
             except FileNotFoundError:
                 pass
+
+
+def test_relative_dates_use_repeatable_monday():
+    monday = date(2026, 12, 28)
+    assert extract_rule_based("deliver tomorrow evening", today=monday).preferred_date == "2026-12-29"
+    assert extract_rule_based("day after tomorrow morning", today=monday).preferred_date == "2026-12-30"
+    assert extract_rule_based("parso shaam", today=monday).preferred_date == "2026-12-30"
+
+
+def test_negation_does_not_reschedule():
+    extracted = extract_rule_based("Please don't deliver it")
+    assert extracted.intent in {"never_ordered", "refuse"}
+
+
+def test_reschedule_slot_is_tenant_scoped():
+    fd, db_path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    try:
+        storage = Storage(db_path)
+        assert storage.reserve_reschedule_slot("NDR-1", 1, tenant_id="tenant-a")
+        assert not storage.reserve_reschedule_slot("NDR-1", 1, tenant_id="tenant-a")
+        assert storage.reserve_reschedule_slot("NDR-1", 1, tenant_id="tenant-b")
+    finally:
+        gc.collect()
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.unlink(db_path + suffix)
+            except FileNotFoundError:
+                pass
+
+
+def test_parser_disabled_eval_score_drops():
+    from scripts.eval import run
+
+    enabled = run("fallback", disable_parser=False)
+    disabled = run("fallback", disable_parser=True)
+    enabled_address = enabled["scores"]["line1"]["accuracy"]
+    disabled_address = disabled["scores"].get("line1", {}).get("accuracy", 0.0)
+    assert disabled_address < enabled_address

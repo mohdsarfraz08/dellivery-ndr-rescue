@@ -86,6 +86,8 @@ redactor = PIIRedactor()
 state_machine = NDRStateMachine()
 llm_extractor = GeminiIntentExtractor()
 _eval_clients: dict[str, TMSClient] = {}
+_eval_tenants: dict[str, str] = {}
+_eval_source_ndrs: dict[str, str] = {}
 
 _REPLY_TEMPLATES: dict[str, str] = {
     "confirm_reschedule": "Please confirm: should we reschedule this delivery for the requested date and slot?",
@@ -208,6 +210,8 @@ async def create_eval_conversation(payload: EvalConversationPayload) -> dict[str
         address_line1=address.get("line1") if isinstance(address, dict) else None,
     )
     _eval_clients[conversation_id] = client
+    _eval_tenants[conversation_id] = tenant_key_hash
+    _eval_source_ndrs[conversation_id] = ndr_id
 
     opening = {
         "CUSTOMER_NOT_REACHABLE": "Could we reschedule this delivery? Please share a date and slot.",
@@ -265,7 +269,7 @@ async def send_eval_message(conversation_id: str, payload: EvalMessagePayload) -
     )
     storage.add_message(conversation_id, "customer", redacted.sanitized_text, text)
 
-    parsed_address = parse_address(text)
+    parsed_address = None if getattr(app.state, "address_parser_disabled", False) else parse_address(text)
     if parsed_address:
         extracted = ExtractedIntent(
             intent="update_address",
@@ -275,36 +279,56 @@ async def send_eval_message(conversation_id: str, payload: EvalMessagePayload) -
             new_pincode=parsed_address["pincode"],
             confidence=0.95,
         )
+    elif getattr(app.state, "address_parser_disabled", False):
+        extracted = extract_rule_based(
+            redacted.sanitized_text,
+            today=getattr(app.state, "eval_today", None),
+            use_address_parser=False,
+        )
     else:
         try:
             extracted = await llm_extractor.extract(
                 redacted.sanitized_text,
                 reason_code=ctx.reason_code.value,
+                today=getattr(app.state, "eval_today", None),
             )
         except (httpx.HTTPError, RuntimeError, KeyError, json.JSONDecodeError):
-            extracted = extract_rule_based(redacted.sanitized_text)
+            extracted = extract_rule_based(
+                redacted.sanitized_text,
+                today=getattr(app.state, "eval_today", None),
+            )
     if extracted.new_address:
         extracted.new_address = redacted.rehydrate(extracted.new_address)
     if extracted.new_pincode:
         extracted.new_pincode = redacted.rehydrate(extracted.new_pincode)
 
-    transition = state_machine.process_intent(ctx, extracted)
+    transition = state_machine.process_intent(
+        ctx,
+        extracted,
+        today=getattr(app.state, "eval_today", None),
+    )
     if transition.tms_action and transition.tms_action.get("action") == "pincode_check":
         try:
             pincode_result = await client.check_pincode(str(extracted.new_pincode))
             serviceable = bool(pincode_result.get("serviceable", False))
         except (httpx.HTTPError, RuntimeError):
             serviceable = False
-        transition = state_machine.process_intent(ctx, extracted, pincode_serviceable=serviceable)
+        transition = state_machine.process_intent(
+            ctx,
+            extracted,
+            today=getattr(app.state, "eval_today", None),
+            pincode_serviceable=serviceable,
+        )
 
     if transition.tms_action:
         action = transition.tms_action
         awb = str(case["awb"])
         if action["action"] == "reschedule":
             reserved = storage.reserve_reschedule_slot(
-                conversation_id,
-                int(action.get("attempt_no", case["attempt_no"])),
-                awb,
+                ndr_id=_eval_source_ndrs.get(conversation_id, conversation_id),
+                attempt_no=int(action.get("attempt_no", case["attempt_no"])),
+                awb=awb,
+                tenant_id=_eval_tenants.get(conversation_id, ""),
             )
             if not reserved:
                 raw_reply = "This delivery attempt has already been rescheduled."
@@ -426,16 +450,24 @@ async def chat_webhook(payload: ChatWebhookPayload) -> dict[str, Any]:
             extracted = await llm_extractor.extract(
                 redacted.sanitized_text,
                 reason_code=ctx.reason_code.value,
+                today=getattr(app.state, "eval_today", None),
             )
         except (httpx.HTTPError, RuntimeError, KeyError, json.JSONDecodeError):
-            extracted = extract_rule_based(redacted.sanitized_text)
+            extracted = extract_rule_based(
+                redacted.sanitized_text,
+                today=getattr(app.state, "eval_today", None),
+            )
     if extracted.new_address:
         extracted.new_address = redacted.rehydrate(extracted.new_address)
     if extracted.new_pincode:
         extracted.new_pincode = redacted.rehydrate(extracted.new_pincode)
 
     # 6. Deterministic state transition
-    transition = state_machine.process_intent(ctx, extracted)
+    transition = state_machine.process_intent(
+        ctx,
+        extracted,
+        today=getattr(app.state, "eval_today", None),
+    )
     if transition.tms_action and transition.tms_action.get("action") == "pincode_check":
         try:
             tms = getattr(app.state, "tms_client", None)
@@ -449,6 +481,7 @@ async def chat_webhook(payload: ChatWebhookPayload) -> dict[str, Any]:
         transition = state_machine.process_intent(
             ctx,
             extracted,
+            today=getattr(app.state, "eval_today", None),
             pincode_serviceable=serviceable,
         )
     persisted_state = transition.new_state

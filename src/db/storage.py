@@ -78,11 +78,12 @@ class Storage:
                 );
 
                 CREATE TABLE IF NOT EXISTS reschedule_slots (
+                    tenant_id TEXT NOT NULL DEFAULT '',
                     ndr_id TEXT NOT NULL,
                     attempt_no INTEGER NOT NULL,
                     awb TEXT,
                     reserved_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                    PRIMARY KEY (ndr_id, attempt_no)
+                    PRIMARY KEY (tenant_id, ndr_id, attempt_no)
                 );
                 """
             )
@@ -108,6 +109,30 @@ class Storage:
                 conn.execute("ALTER TABLE ndr_cases ADD COLUMN awb TEXT")
             if "pending_action_json" not in existing_case_columns:
                 conn.execute("ALTER TABLE ndr_cases ADD COLUMN pending_action_json TEXT")
+            existing_slot_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(reschedule_slots)").fetchall()
+            }
+            if "tenant_id" not in existing_slot_columns:
+                conn.execute("ALTER TABLE reschedule_slots RENAME TO reschedule_slots_old")
+                conn.execute(
+                    """
+                    CREATE TABLE reschedule_slots (
+                        tenant_id TEXT NOT NULL DEFAULT '',
+                        ndr_id TEXT NOT NULL,
+                        attempt_no INTEGER NOT NULL,
+                        awb TEXT,
+                        reserved_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY (tenant_id, ndr_id, attempt_no)
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO reschedule_slots "
+                    "(tenant_id, ndr_id, attempt_no, awb, reserved_at) "
+                    "SELECT '', ndr_id, attempt_no, awb, reserved_at "
+                    "FROM reschedule_slots_old"
+                )
+                conn.execute("DROP TABLE reschedule_slots_old")
 
     def upsert_case(
         self,
@@ -241,22 +266,35 @@ class Storage:
             row = conn.execute("SELECT 1 FROM opt_outs WHERE phone = ?", (phone,)).fetchone()
             return row is not None
 
-    def reserve_reschedule_slot(self, ndr_id: str, attempt_no: int, awb: str | None = None) -> bool:
+    def reserve_reschedule_slot(
+        self,
+        ndr_id: str,
+        attempt_no: int,
+        awb: str | None = None,
+        tenant_id: str = "",
+    ) -> bool:
         with self._connect() as conn:
             try:
                 conn.execute(
-                    "INSERT INTO reschedule_slots (ndr_id, attempt_no, awb) VALUES (?, ?, ?)",
-                    (ndr_id, attempt_no, awb),
+                    "INSERT INTO reschedule_slots "
+                    "(tenant_id, ndr_id, attempt_no, awb) VALUES (?, ?, ?, ?)",
+                    (tenant_id, ndr_id, attempt_no, awb),
                 )
                 return True
             except sqlite3.IntegrityError:
                 return False
 
-    def release_reschedule_slot(self, ndr_id: str, attempt_no: int) -> None:
+    def release_reschedule_slot(
+        self,
+        ndr_id: str,
+        attempt_no: int,
+        tenant_id: str = "",
+    ) -> None:
         with self._connect() as conn:
             conn.execute(
-                "DELETE FROM reschedule_slots WHERE ndr_id = ? AND attempt_no = ?",
-                (ndr_id, attempt_no),
+                "DELETE FROM reschedule_slots "
+                "WHERE tenant_id = ? AND ndr_id = ? AND attempt_no = ?",
+                (tenant_id, ndr_id, attempt_no),
             )
 
     def enqueue_job(self, ndr_id: str, action: str, payload: dict[str, Any]) -> int:

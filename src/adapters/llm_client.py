@@ -164,30 +164,64 @@ def parse_address(message: str) -> dict[str, str] | None:
     }
 
 
-def extract_rule_based(message: str) -> ExtractedIntent:
+def extract_rule_based(
+    message: str,
+    today: date | None = None,
+    use_address_parser: bool = True,
+) -> ExtractedIntent:
     text = message.lower()
     intent = "unclear"
-    if re.search(r"\b(yes|haan|ha|haanji|sahi|correct)\b", text) and len(text.split()) <= 8:
+    if re.search(
+        r"(?:don't|do\s*not|मत|नहीं).*?(?:deliver|delivery|भेज|चाहिए)",
+        text,
+        re.IGNORECASE,
+    ):
+        intent = "refuse"
+    elif re.search(
+        r"(?:never|not|नहीं|வேண்டாம்).*?(?:want|order|ordered|चाहिए|வாங்க)",
+        text,
+        re.IGNORECASE,
+    ):
+        intent = "never_ordered"
+    elif re.search(
+        r"(?:\byes\b|\bhaan\b|\bha\b|\bhaanji\b|\bsahi\b|\bcorrect\b|हाँ|हां|ஆம்|சரி)",
+        text,
+        re.IGNORECASE,
+    ) and len(text.split()) <= 12:
         intent = "confirm"
     elif re.search(r"\b(refund|discount|cashback)\b", text):
         intent = "unclear"
     elif re.search(r"\babuse|fight|idiot|stupid\b", text):
         intent = "abuse"
-    elif re.search(r"\bnever ordered|cancel parcel|don't want\b", text):
+    elif re.search(
+        r"(?:never ordered|cancel parcel|don't want|नहीं चाहिए|வாங்க விரும்ப)",
+        text,
+        re.IGNORECASE,
+    ):
         intent = "never_ordered"
     elif re.search(r"\b(?:want|wants|still want|deliver|delivery)\b.*\b(?:deliver|delivery|yes|want)\b", text):
         intent = "accept_delivery"
-    elif re.search(r"\baddress|house|flat|landmark|pincode\b", text):
+    elif re.search(r"(?:\baddress\b|\bhouse\b|\bflat\b|\blandmark\b|\bpincode\b|पता|मुकावर|முகவரி)", text, re.IGNORECASE):
         intent = "update_address"
-    elif re.search(r"\bprepaid|pay now|payment link\b", text):
+    elif re.search(
+        r"(?:\bprepaid\b|\bpay now\b|\bpayment link\b|ऑनलाइन|पैसे|பணம்|ஆன்லைன்)",
+        text,
+        re.IGNORECASE,
+    ):
         intent = "prepaid_link"
-    elif re.search(r"\b(deliver|delivery|reschedule|tomorrow|today|morning|afternoon|evening)\b", text):
+    elif re.search(
+        r"(?:\bdeliver\b|\bdelivery\b|\breschedule\b|\btomorrow\b|\btoday\b|"
+        r"\bmorning\b|\bafternoon\b|\bevening\b|\bkal\b|\bparso\b|"
+        r"\bsubah\b|\bshaam\b|\bdopahar\b|कल|परसों|सुबह|शाम|दोपहर|tomorrow)",
+        text,
+        re.IGNORECASE,
+    ):
         intent = "reschedule"
 
     date_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", text)
     preferred_date = date_match.group(1) if date_match else None
     if preferred_date is None:
-        today_ist = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+        today_ist = today or datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
         if re.search(r"\b(?:day after tomorrow|parso|परसों)\b", text):
             preferred_date = (today_ist + timedelta(days=2)).isoformat()
         elif re.search(r"\btomorrow\b|कल\b", text):
@@ -202,7 +236,7 @@ def extract_rule_based(message: str) -> ExtractedIntent:
             slot_match = "evening"
         elif re.search(r"dopahar|दोपहर|afternoon", text):
             slot_match = "afternoon"
-    address = parse_address(message)
+    address = parse_address(message) if use_address_parser else None
     pincode_match = re.search(r"\b([1-9]\d{4,6})\b", text)
     return ExtractedIntent(
         intent=intent,

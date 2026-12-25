@@ -27,6 +27,7 @@ class Storage:
                 """
                 CREATE TABLE IF NOT EXISTS ndr_cases (
                     ndr_id TEXT PRIMARY KEY,
+                    awb TEXT,
                     attempt_no INTEGER NOT NULL DEFAULT 1,
                     reason_code TEXT NOT NULL,
                     state TEXT NOT NULL,
@@ -87,6 +88,11 @@ class Storage:
                 "ON outbox_jobs(ndr_id, action, idempotency_key) "
                 "WHERE action = 'reschedule'"
             )
+            existing_case_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(ndr_cases)").fetchall()
+            }
+            if "awb" not in existing_case_columns:
+                conn.execute("ALTER TABLE ndr_cases ADD COLUMN awb TEXT")
 
     def upsert_case(
         self,
@@ -99,19 +105,21 @@ class Storage:
         customer_name: str | None = None,
         customer_phone: str | None = None,
         address_line1: str | None = None,
+        awb: str | None = None,
     ) -> None:
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO ndr_cases (
                     ndr_id, attempt_no, reason_code, state, language,
-                    customer_name, customer_phone, address_line1
+                    customer_name, customer_phone, address_line1, awb
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(ndr_id) DO UPDATE SET
                     attempt_no = excluded.attempt_no,
                     state = excluded.state,
                     language = COALESCE(excluded.language, ndr_cases.language),
+                    awb = COALESCE(excluded.awb, ndr_cases.awb),
                     updated_at = CURRENT_TIMESTAMP
                 """,
                 (
@@ -123,6 +131,7 @@ class Storage:
                     customer_name,
                     customer_phone,
                     address_line1,
+                    awb,
                 ),
             )
 

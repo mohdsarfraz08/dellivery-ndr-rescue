@@ -31,7 +31,19 @@ async def lifespan(app: FastAPI):
         os.getenv("TMS_BASE_URL", "http://localhost:8080"),
         os.getenv("TMS_API_KEY", ""),
     )
-    poller = NDRPoller(tms_client, storage=storage)
+    def on_new_event(event: dict[str, Any]) -> None:
+        storage.upsert_case(
+            ndr_id=str(event["ndr_id"]),
+            attempt_no=int(event.get("attempt_no", 1)),
+            reason_code=str(event.get("reason_code", "CUSTOMER_NOT_REACHABLE")),
+            state=State.AWAITING_INPUT.value,
+            customer_name=(event.get("customer") or {}).get("name") if isinstance(event.get("customer"), dict) else None,
+            customer_phone=(event.get("customer") or {}).get("phone") if isinstance(event.get("customer"), dict) else None,
+            address_line1=(event.get("address") or {}).get("line1") if isinstance(event.get("address"), dict) else None,
+            awb=str(event.get("awb")) if event.get("awb") else None,
+        )
+
+    poller = NDRPoller(tms_client, on_new_event=on_new_event, storage=storage)
     worker = OutboxWorker(storage, tms_client)
     poll_task = asyncio.create_task(_poll_forever(poller))
     worker_task = asyncio.create_task(worker.run_forever())
@@ -95,6 +107,7 @@ _REPLY_TEMPLATES: dict[str, str] = {
 
 class ChatWebhookPayload(BaseModel):
     ndr_id: str
+    awb: str | None = None
     message: str
     attempt_no: int = 1
     reason_code: str = "CUSTOMER_NOT_REACHABLE"
@@ -109,6 +122,7 @@ class TakeoverPayload(BaseModel):
 
 class EvalConversationPayload(BaseModel):
     ndr_id: str
+    awb: str | None = None
     reason_code: str = "CUSTOMER_NOT_REACHABLE"
     attempt_no: int = 1
     customer_name: str | None = None
@@ -171,6 +185,8 @@ async def create_eval_conversation(payload: EvalConversationPayload) -> dict[str
         customer_name=payload.customer_name,
         customer_phone=payload.customer_phone,
         address_line1=payload.address_line1,
+        awb=payload.awb,
+        awb=payload.awb,
     )
     return {"id": payload.ndr_id, "ndr_id": payload.ndr_id, "state": State.AWAITING_INPUT.value}
 
@@ -280,7 +296,9 @@ async def chat_webhook(payload: ChatWebhookPayload) -> dict[str, Any]:
     if transition.tms_action:
         action_name = str(transition.tms_action["action"])
         if action_name != "pincode_check":
-            storage.enqueue_job(payload.ndr_id, action_name, transition.tms_action)
+            action_payload = dict(transition.tms_action)
+            action_payload["awb"] = case.get("awb") or payload.awb
+            storage.enqueue_job(payload.ndr_id, action_name, action_payload)
 
     # 7. Post-LLM policy guard check on outgoing message
     raw_reply = _REPLY_TEMPLATES.get(transition.reply_key, _REPLY_TEMPLATES["safe_fallback"])

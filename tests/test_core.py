@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from adapters.tms_client import build_idempotency_key
+from adapters.tms_client import TMSClient, build_idempotency_key
 from core.pii_redactor import PIIRedactor
 from core.policy_guard import PolicyGuard
 from core.state_machine import (
@@ -128,3 +128,13 @@ def test_unicode_digits_are_redacted_before_llm():
     result = redactor.redact("मेरा फोन ९८७६५४३२१० है")
     assert "९" not in result.sanitized_text
     assert "[PHONE_" in result.sanitized_text
+
+
+@pytest.mark.asyncio
+async def test_tms_client_uses_sandbox_bearer_auth_and_v1_routes():
+    client = TMSClient("https://sandbox.example/v1", "test-key")
+    try:
+        assert client.base_url == "https://sandbox.example"
+        assert client._client.headers["Authorization"] == "Bearer test-key"
+    finally:
+        await client.close()

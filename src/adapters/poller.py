@@ -30,7 +30,7 @@ class NDRPoller:
 
         while True:
             data = await self.tms_client.fetch_ndr_page(page=page, page_size=self.page_size)
-            items: list[dict[str, Any]] = data.get("items", [])
+            items: list[dict[str, Any]] = data.get("data", data.get("items", []))
             if not items:
                 break
 

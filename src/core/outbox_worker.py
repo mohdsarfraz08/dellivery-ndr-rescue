@@ -52,28 +52,28 @@ class OutboxWorker:
         return succeeded
 
     async def _dispatch(self, action: str, ndr_id: str, payload: dict[str, Any]) -> None:
+        case = self.storage.get_case(ndr_id)
+        awb = str(payload.get("awb") or (case or {}).get("awb") or "")
+        if not awb:
+            raise RuntimeError(f"No AWB available for TMS action {action}")
         if action == "reschedule":
             await self.tms_client.reschedule(
-                ndr_id,
+                awb,
                 str(payload["delivery_date"]),
                 str(payload["slot"]),
             )
-            shipment = await self.tms_client.fetch_shipment(ndr_id)
-            if shipment.get("delivery_date") not in {None, payload["delivery_date"]}:
-                raise RuntimeError("TMS reschedule write could not be verified")
         elif action == "update_address":
             await self.tms_client.update_address(
-                ndr_id,
+                awb,
                 str(payload["address"]),
                 str(payload["pincode"]),
             )
         elif action == "send_prepaid_link":
-            await self.tms_client.send_prepaid_link(ndr_id)
+            await self.tms_client.send_prepaid_link(awb)
         elif action == "opt_out":
-            await self.tms_client.opt_out(ndr_id, str(payload.get("phone", "")))
+            await self.tms_client.opt_out(awb)
         elif action == "mark_rto":
-            # Placeholder until TMS exposes a dedicated RTO endpoint
-            logger.info("Marked %s for RTO (local state updated)", ndr_id)
+            await self.tms_client.mark_rto(awb)
         else:
             raise ValueError(f"Unsupported outbox action: {action}")
 

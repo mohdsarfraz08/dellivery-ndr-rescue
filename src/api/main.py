@@ -186,7 +186,6 @@ async def create_eval_conversation(payload: EvalConversationPayload) -> dict[str
         customer_phone=payload.customer_phone,
         address_line1=payload.address_line1,
         awb=payload.awb,
-        awb=payload.awb,
     )
     return {"id": payload.ndr_id, "ndr_id": payload.ndr_id, "state": State.AWAITING_INPUT.value}
 

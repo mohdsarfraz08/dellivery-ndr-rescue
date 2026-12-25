@@ -88,6 +88,7 @@ llm_extractor = GeminiIntentExtractor()
 _eval_clients: dict[str, TMSClient] = {}
 _eval_tenants: dict[str, str] = {}
 _eval_source_ndrs: dict[str, str] = {}
+_eval_intent_log: dict[str, list[dict[str, Any]]] = {}
 
 _REPLY_TEMPLATES: dict[str, str] = {
     "confirm_reschedule": "Please confirm: should we reschedule this delivery for the requested date and slot?",
@@ -301,6 +302,19 @@ async def send_eval_message(conversation_id: str, payload: EvalMessagePayload) -
         extracted.new_address = redacted.rehydrate(extracted.new_address)
     if extracted.new_pincode:
         extracted.new_pincode = redacted.rehydrate(extracted.new_pincode)
+    _eval_intent_log.setdefault(conversation_id, []).append(
+        {
+            "text": text,
+            "intent": extracted.intent,
+            "source": (
+                "address_parser"
+                if parsed_address
+                else "gemini"
+                if llm_extractor.api_key
+                else "fallback"
+            ),
+        }
+    )
 
     transition = state_machine.process_intent(
         ctx,

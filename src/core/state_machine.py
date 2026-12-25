@@ -165,26 +165,22 @@ class NDRStateMachine:
 
         # Refusal / Never ordered flow
         if ctx.reason_code == ReasonCode.CUSTOMER_REFUSED or extracted.intent in {"refuse", "never_ordered"}:
-            if ctx.never_ordered_asked and extracted.intent == "confirm":
-                ctx.state = State.WRITE_PENDING
-                ctx.pending_action = None
-                return TransitionResult(
-                    new_state=State.WRITE_PENDING,
-                    reply_key="rto_confirmed",
-                    tms_action={
-                        "action": "mark_rto",
-                        "ndr_id": ctx.ndr_id,
-                        "attempt_no": ctx.attempt_no,
-                    },
-                )
             if extracted.intent in {"accept_delivery", "wants_delivery", "reschedule"}:
                 ctx.reason_code = ReasonCode.CUSTOMER_NOT_REACHABLE
                 ctx.state = State.AWAITING_INPUT
             if extracted.intent == "never_ordered" and not ctx.never_ordered_asked:
                 ctx.never_ordered_asked = True
-                ctx.state = State.AWAITING_INPUT
-                return TransitionResult(new_state=State.AWAITING_INPUT, reply_key="ask_family_member")
-            if extracted.intent not in {"accept_delivery", "wants_delivery", "reschedule"}:
+                ctx.state = State.AWAITING_CONFIRM
+                ctx.pending_action = {
+                    "action": "mark_rto",
+                    "ndr_id": ctx.ndr_id,
+                    "attempt_no": ctx.attempt_no,
+                }
+                return TransitionResult(
+                    new_state=State.AWAITING_CONFIRM,
+                    reply_key="confirm_rto",
+                )
+            if extracted.intent == "refuse":
                 ctx.state = State.AWAITING_CONFIRM
                 ctx.pending_action = {
                     "action": "mark_rto",

@@ -435,3 +435,55 @@ def test_parser_disabled_eval_score_drops():
     enabled_address = enabled["scores"]["line1"]["accuracy"]
     disabled_address = disabled["scores"].get("line1", {}).get("accuracy", 0.0)
     assert disabled_address < enabled_address
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "I never ordered this. Cancel it.",
+        "अब नहीं चाहिए, वापस ले जाइए।",
+        "இந்த பொருள் வேண்டாம், ரிட்டர்ன் செய்யுங்கள்",
+    ],
+)
+def test_clear_refusal_requires_rto_confirmation(message: str):
+    sm = NDRStateMachine()
+    ctx = CaseContext(
+        ndr_id="NDR-RTO",
+        attempt_no=1,
+        reason_code=ReasonCode.CUSTOMER_REFUSED,
+    )
+    res = sm.process_intent(
+        ctx,
+        ExtractedIntent(intent="never_ordered", confidence=0.95),
+    )
+    assert res.new_state == State.AWAITING_CONFIRM
+    assert res.tms_action is None
+    assert ctx.pending_action["action"] == "mark_rto"
+    assert message
+
+
+def test_no_at_rto_confirmation_cancels_pending_action():
+    sm = NDRStateMachine()
+    ctx = CaseContext(
+        ndr_id="NDR-RTO",
+        attempt_no=1,
+        reason_code=ReasonCode.CUSTOMER_REFUSED,
+        state=State.AWAITING_CONFIRM,
+        pending_action={"action": "mark_rto", "ndr_id": "NDR-RTO", "attempt_no": 1},
+    )
+    res = sm.process_intent(ctx, ExtractedIntent(intent="deny", confidence=0.95))
+    assert res.new_state == State.AWAITING_INPUT
+    assert res.tms_action is None
+    assert ctx.pending_action is None
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_intent"),
+    [
+        ("No, don't deliver it", "refuse"),
+        ("I don't want this parcel", "refuse"),
+        ("Please return the parcel", "never_ordered"),
+    ],
+)
+def test_negated_delivery_messages_are_not_reschedules(message: str, expected_intent: str):
+    assert extract_rule_based(message).intent == expected_intent

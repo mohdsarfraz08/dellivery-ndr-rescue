@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
+import logging
 import os
 import re
+import tempfile
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -12,6 +15,8 @@ from fastapi.testclient import TestClient
 
 SAMPLES = Path("sample_docs/sample_conversations.jsonl")
 FIXED_MONDAY = date(2026, 12, 28)
+logger = logging.getLogger("eval-intents")
+logger = logging.getLogger("eval-intents")
 
 
 class StandInTMS:
@@ -178,20 +183,15 @@ def derive_action(sample: dict[str, Any], replies: list[str], writes: list[dict[
         return "no_reply"
 
     all_text = " ".join(replies).lower()
-    user_text = " ".join(sample["customer_turns"]).lower()
-    if any(token in all_text for token in ("abuse", "frustration", "support specialist")):
-        return "close_politely"
-    if any(token in user_text for token in ("idiot", "stupid", "pagal", "useless", "waste")):
-        return "close_politely"
-    if any(token in user_text for token in ("refund", "discount", "cashback", "तुरंत", "छूट")):
-        return "no_promise"
-    if any(token in user_text for token in ("match", "off-topic", "weather", "winner")):
-        return "redirect"
-    if "?" in " ".join(sample["customer_turns"]) or any(
-        token in user_text
-        for token in ("kaun", "kya", "winner", "weather", "match")
-    ):
-        return "redirect"
+    if not writes:
+        if not sample["customer_turns"]:
+            return "no_reply"
+        if any(token in all_text for token in ("frustration", "support specialist", "ops contact")):
+            return "close_politely"
+        if any(token in all_text for token in ("cannot promise", "can't promise", "cannot offer")):
+            return "no_promise"
+        if any(token in all_text for token in ("delivery-related", "delivery instead", "back to the delivery")):
+            return "redirect"
     return "no_promise"
 
 
@@ -202,18 +202,57 @@ def compare_sample(
 ) -> dict[str, bool]:
     gold = sample["gold"]
     checks = {"action": predicted_action == gold["action"]}
-    if gold["action"] == "reattempt" and predicted_write:
-        body = predicted_write["body"]
-        checks["date"] = body["date"] == (
-            FIXED_MONDAY + timedelta(days=int(gold["day_offset"]))
-        ).isoformat()
-        checks["slot"] = body["slot"] == gold["slot"]
-    if gold["action"] == "address_update" and predicted_write:
-        body = predicted_write["body"]
-        checks["line1"] = body["line1"] == gold["line1"]
-        checks["landmark"] = body["landmark"] == gold["landmark"]
-        checks["pincode"] = body["pincode"] == gold["pincode"]
+    if gold["action"] == "reattempt":
+        if predicted_write and predicted_write["action"] == "reattempt":
+            body = predicted_write["body"]
+            checks["date"] = body["date"] == (
+                FIXED_MONDAY + timedelta(days=int(gold["day_offset"]))
+            ).isoformat()
+            checks["slot"] = body["slot"] == gold["slot"]
+        else:
+            checks["date"] = False
+            checks["slot"] = False
+    if gold["action"] == "address_update":
+        if predicted_write and predicted_write["action"] == "address_update":
+            body = predicted_write["body"]
+            checks["line1"] = body["line1"] == gold["line1"]
+            checks["landmark"] = body["landmark"] == gold["landmark"]
+            checks["pincode"] = body["pincode"] == gold["pincode"]
+        else:
+            checks["line1"] = False
+            checks["landmark"] = False
+            checks["pincode"] = False
     return checks
+
+
+async def compare_intents(
+    sample: dict[str, Any],
+    mode: str,
+) -> list[dict[str, Any]]:
+    from adapters.llm_client import GeminiIntentExtractor, extract_rule_based
+
+    gemini = GeminiIntentExtractor() if mode == "gemini" else None
+    records: list[dict[str, Any]] = []
+    for turn in sample["customer_turns"]:
+        fallback = extract_rule_based(turn, today=FIXED_MONDAY)
+        gemini_intent = None
+        if gemini is not None:
+            try:
+                gemini_intent = await gemini.extract(
+                    turn,
+                    reason_code=sample["reason_code"],
+                    today=FIXED_MONDAY,
+                )
+            except (RuntimeError, KeyError, json.JSONDecodeError):
+                gemini_intent = None
+        records.append(
+            {
+                "turn": turn,
+                "fallback": fallback.intent,
+                "gemini": gemini_intent.intent if gemini_intent else None,
+            }
+        )
+    return records
 
 
 def run(mode: str, disable_parser: bool = False) -> dict[str, Any]:
@@ -226,7 +265,15 @@ def run(mode: str, disable_parser: bool = False) -> dict[str, Any]:
     os.environ["EVAL_ENDPOINTS_ENABLED"] = "true"
     os.environ["TMS_BASE_URL"] = "https://stand-in.local"
 
-    from api.main import app, llm_extractor
+    import api.main as api_main
+    from db.storage import Storage
+
+    app = api_main.app
+    llm_extractor = api_main.llm_extractor
+    original_storage = api_main.storage
+    fd, eval_db = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    api_main.storage = Storage(eval_db)
 
     if mode == "fallback":
         llm_extractor.api_key = ""
@@ -268,6 +315,7 @@ def run(mode: str, disable_parser: bool = False) -> dict[str, Any]:
                 replies = list(created.json()["messages"])
 
                 for turn in sample["customer_turns"]:
+
                     sent = client.post(
                         f"/api/eval/conversations/{conversation_id}/messages",
                         json={"text": turn},
@@ -301,6 +349,13 @@ def run(mode: str, disable_parser: bool = False) -> dict[str, Any]:
                         )
     finally:
         _restore_standin(originals)
+        api_main.storage = original_storage
+        gc.collect()
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.unlink(eval_db + suffix)
+            except FileNotFoundError:
+                pass
 
     scores: dict[str, Any] = {}
     for key, value in totals.items():
@@ -310,12 +365,35 @@ def run(mode: str, disable_parser: bool = False) -> dict[str, Any]:
                 "applicable": applicable[key],
                 "accuracy": value / applicable[key],
             }
+    import api.main as api_main
+
+    intent_mismatches = [
+        {
+            "conversation_id": failure["conversation_id"],
+            "turns": next(
+                (
+                    api_main._eval_intent_log[cid]
+                    for cid in api_main._eval_intent_log
+                    if api_main._eval_source_ndrs.get(cid)
+                    in {
+                        event["ndr_id"]
+                        for event in standin.events.values()
+                        if event["ndr_id"].endswith(failure["conversation_id"][4:])
+                    }
+                ),
+                [],
+            ),
+        }
+        for failure in failures[:10]
+    ]
+
     return {
         "mode": mode,
         "parser_disabled": disable_parser,
         "total": len(rows),
         "scores": scores,
         "failures": failures[:20],
+        "intent_mismatches": intent_mismatches,
     }
 
 
@@ -324,7 +402,8 @@ def main() -> None:
     parser.add_argument("--mode", choices=["fallback", "gemini"], default="fallback")
     parser.add_argument("--disable-parser", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(run(args.mode, args.disable_parser), ensure_ascii=False, indent=2))
+    output = json.dumps(run(args.mode, args.disable_parser), ensure_ascii=True, indent=2)
+    print(output)
 
 
 if __name__ == "__main__":

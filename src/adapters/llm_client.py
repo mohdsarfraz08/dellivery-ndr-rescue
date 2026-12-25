@@ -171,13 +171,15 @@ def extract_rule_based(
 ) -> ExtractedIntent:
     text = message.lower()
     intent = "unclear"
-    if re.search(
+    if re.search(r"^\s*(?:no|नहीं|வேண்டாம்)\s*[.!]?$", text, re.IGNORECASE):
+        intent = "deny"
+    elif re.search(
         r"(?:don't|do\s*not|मत|नहीं).*?(?:deliver|delivery|भेज|चाहिए)",
         text,
         re.IGNORECASE,
-    ):
+    ) or re.search(r"\b(?:i\s+)?don't\s+want\b.*\b(?:this\s+)?parcel\b", text, re.IGNORECASE):
         intent = "refuse"
-    elif re.search(
+    elif re.search(r"\b(?:please\s+)?return\b.*\b(?:parcel|shipment|package|item)\b", text, re.IGNORECASE) or re.search(
         r"(?:never|not|नहीं|வேண்டாம்).*?(?:want|order|ordered|चाहिए|வாங்க)",
         text,
         re.IGNORECASE,

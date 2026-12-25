@@ -76,6 +76,14 @@ class Storage:
                     seen_at TEXT DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY (ndr_id, attempt_no)
                 );
+
+                CREATE TABLE IF NOT EXISTS reschedule_slots (
+                    ndr_id TEXT NOT NULL,
+                    attempt_no INTEGER NOT NULL,
+                    awb TEXT,
+                    reserved_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (ndr_id, attempt_no)
+                );
                 """
             )
             existing_outbox_columns = {
@@ -232,6 +240,24 @@ class Storage:
         with self._connect() as conn:
             row = conn.execute("SELECT 1 FROM opt_outs WHERE phone = ?", (phone,)).fetchone()
             return row is not None
+
+    def reserve_reschedule_slot(self, ndr_id: str, attempt_no: int, awb: str | None = None) -> bool:
+        with self._connect() as conn:
+            try:
+                conn.execute(
+                    "INSERT INTO reschedule_slots (ndr_id, attempt_no, awb) VALUES (?, ?, ?)",
+                    (ndr_id, attempt_no, awb),
+                )
+                return True
+            except sqlite3.IntegrityError:
+                return False
+
+    def release_reschedule_slot(self, ndr_id: str, attempt_no: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM reschedule_slots WHERE ndr_id = ? AND attempt_no = ?",
+                (ndr_id, attempt_no),
+            )
 
     def enqueue_job(self, ndr_id: str, action: str, payload: dict[str, Any]) -> int:
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))

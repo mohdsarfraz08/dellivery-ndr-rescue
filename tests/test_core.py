@@ -3,13 +3,13 @@ from __future__ import annotations
 import gc
 import os
 import tempfile
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from adapters.llm_client import extract_rule_based
+from adapters.llm_client import extract_rule_based, parse_address
 from adapters.tms_client import TMSClient, build_idempotency_key
 from core.pii_redactor import PIIRedactor
 from core.policy_guard import PolicyGuard
@@ -246,7 +246,7 @@ def test_eval_endpoint_shapes(monkeypatch):
         assert set(body["messages"][0]) == {"text"}
 
         sent = client.post(
-            "/api/eval/conversations/NDR-EVAL-1/messages",
+            f"/api/eval/conversations/{body['conversation_id']}/messages",
             json={"text": "Please help"},
         )
         assert sent.status_code == 200
@@ -333,3 +333,66 @@ def test_rejected_pincode_keeps_address_flow_open():
     res = sm.process_intent(ctx, extracted, pincode_serviceable=False)
     assert res.new_state == State.AWAITING_INPUT
     assert res.reply_key == "escalate_unserviceable_pincode" or res.reply_key == "ask_address_details"
+
+
+@pytest.mark.parametrize(
+    ("message", "offset"),
+    [
+        ("Please deliver parso evening", 2),
+        ("Deliver day after tomorrow morning", 2),
+        ("कल शाम को भेज दीजिए", 1),
+        ("Tomorrow afternoon please", 1),
+    ],
+)
+def test_relative_delivery_dates(message: str, offset: int):
+    base = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+    parsed = extract_rule_based(message)
+    assert parsed.preferred_date == (base + timedelta(days=offset)).isoformat()
+
+
+@pytest.mark.parametrize(
+    ("message", "line1", "landmark", "pincode"),
+    [
+        (
+            "The address is wrong. It is Flat 302, Shanti Apartments, Sector 21, near SBI ATM, pincode 560038",
+            "Flat 302, Shanti Apartments, Sector 21",
+            "SBI ATM",
+            "560038",
+        ),
+        (
+            "Address galat hai. Flat 302, Shanti Apartments, Sector 21, Reliance Fresh ke paas, pincode 226010",
+            "Flat 302, Shanti Apartments, Sector 21",
+            "Reliance Fresh",
+            "226010",
+        ),
+        (
+            "Ghar ka number missing tha. House 14, 2nd Cross, Kamaraj Nagar, landmark Hanuman temple, pin 411021",
+            "House 14, 2nd Cross, Kamaraj Nagar",
+            "Hanuman temple",
+            "411021",
+        ),
+    ],
+)
+def test_address_parser_returns_tms_fields(message: str, line1: str, landmark: str, pincode: str):
+    parsed = parse_address(message)
+    assert parsed is not None
+    assert parsed["line1"] == line1
+    assert parsed["landmark"] == landmark
+    assert parsed["pincode"] == pincode
+
+
+def test_reschedule_slot_is_reserved_before_write():
+    fd, db_path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    try:
+        storage = Storage(db_path)
+        assert storage.reserve_reschedule_slot("NDR-1", 1)
+        assert not storage.reserve_reschedule_slot("NDR-1", 1)
+        assert storage.reserve_reschedule_slot("NDR-1", 2)
+    finally:
+        gc.collect()
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.unlink(db_path + suffix)
+            except FileNotFoundError:
+                pass

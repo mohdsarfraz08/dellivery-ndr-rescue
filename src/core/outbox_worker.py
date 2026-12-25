@@ -41,6 +41,18 @@ class OutboxWorker:
             payload: dict[str, Any] = json.loads(job["payload_json"])
 
             try:
+                if action == "reschedule":
+                    storage_reserved = self.storage.reserve_reschedule_slot(
+                        ndr_id,
+                        int(payload.get("attempt_no", 1)),
+                        str(payload.get("awb") or ""),
+                    )
+                    if not storage_reserved:
+                        logger.info(
+                            "Reschedule slot already reserved for %s attempt %s",
+                            ndr_id,
+                            payload.get("attempt_no", 1),
+                        )
                 await self._dispatch(action, ndr_id, payload)
                 self.storage.mark_job_done(job_id)
                 self.storage.mark_case_outcome(ndr_id, action)

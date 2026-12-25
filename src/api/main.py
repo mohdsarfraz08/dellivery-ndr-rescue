@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -15,13 +17,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from adapters.llm_client import GeminiIntentExtractor, extract_rule_based
+from adapters.llm_client import GeminiIntentExtractor, extract_rule_based, parse_address
 from adapters.poller import NDRPoller
 from adapters.tms_client import TMSClient
 from core.outbox_worker import OutboxWorker
 from core.pii_redactor import PIIRedactor
 from core.policy_guard import PolicyGuard
-from core.state_machine import CaseContext, NDRStateMachine, ReasonCode, State
+from core.state_machine import CaseContext, ExtractedIntent, NDRStateMachine, ReasonCode, State
 from db.storage import Storage
 
 load_dotenv()
@@ -135,10 +137,6 @@ class EvalConversationPayload(BaseModel):
 class EvalMessagePayload(BaseModel):
     text: str
 
-@app.get("/")
-def root() -> dict[str, str]:
-    return {"status": "ok", "docs": "/docs"}
-
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -195,8 +193,12 @@ async def create_eval_conversation(payload: EvalConversationPayload) -> dict[str
     reason_code = str(ndr.get("reason_code", "CUSTOMER_NOT_REACHABLE"))
     customer = ndr.get("customer")
     address = ndr.get("address")
+    tenant_key_hash = hashlib.sha256(payload.tms_api_key.encode("utf-8")).hexdigest()
+    conversation_id = "CV-" + hashlib.sha256(
+        f"{tenant_key_hash}:{ndr_id}:{payload.awb}:{uuid.uuid4()}".encode()
+    ).hexdigest()[:20]
     storage.upsert_case(
-        ndr_id=ndr_id,
+        ndr_id=conversation_id,
         awb=payload.awb,
         attempt_no=attempt_no,
         reason_code=reason_code,
@@ -205,7 +207,7 @@ async def create_eval_conversation(payload: EvalConversationPayload) -> dict[str
         customer_phone=customer.get("phone") if isinstance(customer, dict) else None,
         address_line1=address.get("line1") if isinstance(address, dict) else None,
     )
-    _eval_clients[ndr_id] = client
+    _eval_clients[conversation_id] = client
 
     opening = {
         "CUSTOMER_NOT_REACHABLE": "Could we reschedule this delivery? Please share a date and slot.",
@@ -214,8 +216,8 @@ async def create_eval_conversation(payload: EvalConversationPayload) -> dict[str
         "COD_NOT_READY": "Would you like to switch this order to prepaid?",
         "CUSTOMER_REFUSED": "Would you still like the shipment to be delivered?",
     }.get(reason_code, "How would you like us to help with this delivery?")
-    storage.add_message(ndr_id, "bot", opening, opening)
-    return {"conversation_id": ndr_id, "messages": [{"text": opening}]}
+    storage.add_message(conversation_id, "bot", opening, opening)
+    return {"conversation_id": conversation_id, "messages": [{"text": opening}]}
 
 
 @app.post("/api/eval/conversations/{conversation_id}/messages")
@@ -235,6 +237,9 @@ async def send_eval_message(conversation_id: str, payload: EvalMessagePayload) -
         reply = _REPLY_TEMPLATES["opt_out_confirmed"]
         storage.add_message(conversation_id, "customer", text, text)
         storage.add_message(conversation_id, "bot", reply, reply)
+        phone = str(case.get("customer_phone") or "")
+        if phone:
+            storage.record_opt_out(phone, conversation_id)
         if case.get("awb"):
             await client.opt_out(str(case["awb"]))
         return {"messages": [{"text": reply}]}
@@ -260,10 +265,24 @@ async def send_eval_message(conversation_id: str, payload: EvalMessagePayload) -
     )
     storage.add_message(conversation_id, "customer", redacted.sanitized_text, text)
 
-    try:
-        extracted = await llm_extractor.extract(redacted.sanitized_text, reason_code=ctx.reason_code.value)
-    except (httpx.HTTPError, RuntimeError, KeyError, json.JSONDecodeError):
-        extracted = extract_rule_based(redacted.sanitized_text)
+    parsed_address = parse_address(text)
+    if parsed_address:
+        extracted = ExtractedIntent(
+            intent="update_address",
+            detected_language=case.get("language"),
+            new_address=parsed_address["line1"],
+            new_landmark=parsed_address["landmark"],
+            new_pincode=parsed_address["pincode"],
+            confidence=0.95,
+        )
+    else:
+        try:
+            extracted = await llm_extractor.extract(
+                redacted.sanitized_text,
+                reason_code=ctx.reason_code.value,
+            )
+        except (httpx.HTTPError, RuntimeError, KeyError, json.JSONDecodeError):
+            extracted = extract_rule_based(redacted.sanitized_text)
     if extracted.new_address:
         extracted.new_address = redacted.rehydrate(extracted.new_address)
     if extracted.new_pincode:
@@ -282,6 +301,21 @@ async def send_eval_message(conversation_id: str, payload: EvalMessagePayload) -
         action = transition.tms_action
         awb = str(case["awb"])
         if action["action"] == "reschedule":
+            reserved = storage.reserve_reschedule_slot(
+                conversation_id,
+                int(action.get("attempt_no", case["attempt_no"])),
+                awb,
+            )
+            if not reserved:
+                raw_reply = "This delivery attempt has already been rescheduled."
+                storage.update_case_state(
+                    conversation_id,
+                    State.RESCUED.value,
+                    pending_action=None,
+                    clear_pending_action=True,
+                )
+                storage.add_message(conversation_id, "bot", raw_reply, raw_reply)
+                return {"messages": [{"text": raw_reply}]}
             await client.reschedule(awb, str(action["delivery_date"]), str(action["slot"]))
         elif action["action"] == "update_address":
             await client.update_address(
@@ -377,13 +411,24 @@ async def chat_webhook(payload: ChatWebhookPayload) -> dict[str, Any]:
         return {"ndr_id": payload.ndr_id, "state": transition.new_state.value, "reply": reply}
 
     # 5. Structured LLM extraction on sanitized text only
-    try:
-        extracted = await llm_extractor.extract(
-            redacted.sanitized_text,
-            reason_code=ctx.reason_code.value,
+    parsed_address = parse_address(payload.message)
+    if parsed_address:
+        extracted = ExtractedIntent(
+            intent="update_address",
+            detected_language=ctx.language,
+            new_address=parsed_address["line1"],
+            new_landmark=parsed_address["landmark"],
+            new_pincode=parsed_address["pincode"],
+            confidence=0.95,
         )
-    except (httpx.HTTPError, RuntimeError, KeyError, json.JSONDecodeError):
-        extracted = extract_rule_based(redacted.sanitized_text)
+    else:
+        try:
+            extracted = await llm_extractor.extract(
+                redacted.sanitized_text,
+                reason_code=ctx.reason_code.value,
+            )
+        except (httpx.HTTPError, RuntimeError, KeyError, json.JSONDecodeError):
+            extracted = extract_rule_based(redacted.sanitized_text)
     if extracted.new_address:
         extracted.new_address = redacted.rehydrate(extracted.new_address)
     if extracted.new_pincode:
@@ -424,6 +469,12 @@ async def chat_webhook(payload: ChatWebhookPayload) -> dict[str, Any]:
         if action_name != "pincode_check":
             action_payload = dict(transition.tms_action)
             action_payload["awb"] = case.get("awb") or payload.awb
+            if action_name == "reschedule":
+                storage.reserve_reschedule_slot(
+                    payload.ndr_id,
+                    int(action_payload.get("attempt_no", payload.attempt_no)),
+                    str(action_payload["awb"] or ""),
+                )
             storage.enqueue_job(payload.ndr_id, action_name, action_payload)
 
     # 7. Post-LLM policy guard check on outgoing message

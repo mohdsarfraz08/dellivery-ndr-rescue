@@ -198,6 +198,15 @@ class NDRStateMachine:
 
         # Address issue flow
         if ctx.reason_code == ReasonCode.ADDRESS_ISSUE or extracted.intent == "update_address":
+            if ctx.pending_action and ctx.pending_action.get("action") == "update_address":
+                if not extracted.new_address:
+                    extracted.new_address = ctx.pending_action.get("address")
+                if not extracted.new_landmark:
+                    extracted.new_landmark = ctx.pending_action.get("landmark")
+                if not extracted.new_pincode:
+                    extracted.new_pincode = ctx.pending_action.get("pincode")
+                if not extracted.new_city:
+                    extracted.new_city = ctx.pending_action.get("city")
             if not extracted.new_address or not extracted.new_pincode:
                 ctx.state = State.AWAITING_INPUT
                 return TransitionResult(new_state=State.AWAITING_INPUT, reply_key="ask_address_details")
@@ -210,6 +219,15 @@ class NDRStateMachine:
                 )
             if not pincode_serviceable:
                 ctx.state = State.AWAITING_INPUT
+                ctx.pending_action = {
+                    "action": "update_address",
+                    "ndr_id": ctx.ndr_id,
+                    "attempt_no": ctx.attempt_no,
+                    "address": extracted.new_address,
+                    "pincode": extracted.new_pincode,
+                    "landmark": extracted.new_landmark or "",
+                    "city": extracted.new_city or "",
+                }
                 return TransitionResult(
                     new_state=State.AWAITING_INPUT,
                     reply_key="ask_address_details",

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import unicodedata
 from datetime import date, datetime, timedelta, timezone
 
 import httpx
@@ -93,6 +94,76 @@ class GeminiIntentExtractor:
         )
 
 
+def parse_address(message: str) -> dict[str, str] | None:
+    text = unicodedata.normalize("NFKC", message)
+    pincode_match = re.search(
+        r"\b(?:pin(?:code)?|पिन(?:कोड)?|பின்கோடு)\s*[:\-]?\s*([1-9]\d{4,6})\b",
+        text,
+        re.IGNORECASE,
+    )
+    if not pincode_match:
+        pincode_match = re.search(r"\b([1-9]\d{5})\b", text)
+    if not pincode_match:
+        pincode_match = re.search(r"\b([1-9]\d{4})\b", text)
+    address_marker = re.search(
+        r"\b(?:flat|house|ghar|address|road|sector|cross|nagar|apartment)\b",
+        text,
+        re.IGNORECASE,
+    )
+    if pincode_match and not address_marker:
+        return {
+            "line1": "",
+            "landmark": "",
+            "pincode": pincode_match.group(1),
+        }
+    if not pincode_match:
+        return None
+
+    landmark_match = re.search(
+        r"\b(?:near|landmark)\s+([^,\n]+)",
+        text,
+        re.IGNORECASE,
+    )
+    if not landmark_match:
+        landmark_match = re.search(
+            r"([^,\n]+?)\s+(?:ke\s+paas|के\s+पास|அருகில்)",
+            text,
+            re.IGNORECASE,
+        )
+    landmark = landmark_match.group(1).strip() if landmark_match else ""
+    landmark = re.sub(r"^(?:landmark|near)\s+", "", landmark, flags=re.IGNORECASE).strip()
+
+    cleaned = re.sub(
+        r"^(?:The address is wrong\.?\s*It is\s*|Address galat hai\.?\s*|"
+        r"Ghar ka number missing tha\.?\s*|House no is missing\.?\s*Full address:\s*|"
+        r"पता गलत है[।.]?\s*|முகவரி தவறு\.?\s*|Address\s+)",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r",?\s*(?:near|landmark)\s+[^,]+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r",?\s*[^,]+\s+(?:ke\s+paas|के\s+पास|அருகில்)",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r",?\s*(?:pin(?:code)?|पिन(?:कोड)?|பின்கோடு)\s*[:\-]?\s*[1-9]\d{4,6}",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r",?\s+[1-9]\d{4,6}\b", "", cleaned)
+    line1 = re.sub(r"\s+", " ", cleaned).strip(" ,.")
+
+    return {
+        "line1": line1,
+        "landmark": landmark,
+        "pincode": pincode_match.group(1),
+    }
+
+
 def extract_rule_based(message: str) -> ExtractedIntent:
     text = message.lower()
     intent = "unclear"
@@ -117,10 +188,10 @@ def extract_rule_based(message: str) -> ExtractedIntent:
     preferred_date = date_match.group(1) if date_match else None
     if preferred_date is None:
         today_ist = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
-        if re.search(r"\btomorrow\b|कल\b", text):
-            preferred_date = (today_ist + timedelta(days=1)).isoformat()
-        elif re.search(r"\b(?:day after tomorrow|parso|परसों)\b", text):
+        if re.search(r"\b(?:day after tomorrow|parso|परसों)\b", text):
             preferred_date = (today_ist + timedelta(days=2)).isoformat()
+        elif re.search(r"\btomorrow\b|कल\b", text):
+            preferred_date = (today_ist + timedelta(days=1)).isoformat()
         elif re.search(r"\btoday\b|आज\b", text):
             preferred_date = today_ist.isoformat()
     slot_match = next((slot for slot in ("morning", "afternoon", "evening") if slot in text), None)
@@ -131,24 +202,15 @@ def extract_rule_based(message: str) -> ExtractedIntent:
             slot_match = "evening"
         elif re.search(r"dopahar|दोपहर|afternoon", text):
             slot_match = "afternoon"
-    pincode_match = re.search(r"\b([1-9]\d{5})\b", text)
-    address_match = re.search(
-        r"(?:(?:house|flat|h\s*no\.?|house\s*no\.?|number)\s*[^,\n]+)(?:,\s*[^,\n]+){0,3}",
-        message,
-        re.IGNORECASE,
-    )
-    landmark_match = re.search(
-        r"(?:near|landmark|ke\s+paas|के\s+पास)\s+([^,\n]+)",
-        message,
-        re.IGNORECASE,
-    )
+    address = parse_address(message)
+    pincode_match = re.search(r"\b([1-9]\d{4,6})\b", text)
     return ExtractedIntent(
         intent=intent,
         detected_language="ta" if re.search(r"[அ-ஹ]", message) else "hi" if re.search(r"[ऀ-ॿ]", message) else "en",
         preferred_date=preferred_date,
         preferred_slot=slot_match,
-        new_address=address_match.group(0).strip() if address_match else None,
-        new_landmark=landmark_match.group(1).strip() if landmark_match else None,
-        new_pincode=pincode_match.group(1) if pincode_match else None,
+        new_address=address["line1"] if address else None,
+        new_landmark=address["landmark"] if address else None,
+        new_pincode=address["pincode"] if address else pincode_match.group(1) if pincode_match else None,
         confidence=0.8 if intent != "unclear" else 0.5,
     )

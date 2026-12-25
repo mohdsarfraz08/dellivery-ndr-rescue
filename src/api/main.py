@@ -1,31 +1,71 @@
 from __future__ import annotations
 
 import os
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import date
 from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from fastapi.staticfiles import StaticFiles
+from pathlib import Path
 
-from adapters.llm_client import GeminiIntentExtractor
+from adapters.llm_client import GeminiIntentExtractor, extract_rule_based
 from core.pii_redactor import PIIRedactor
 from core.policy_guard import PolicyGuard
 from core.state_machine import CaseContext, NDRStateMachine, ReasonCode, State
 from db.storage import Storage
+from adapters.tms_client import TMSClient
+from adapters.poller import NDRPoller
+from core.outbox_worker import OutboxWorker
 
 load_dotenv()
-app = FastAPI(title="Dellivery NDR Rescue API", version="0.1.0")
+storage = Storage(os.getenv("DB_PATH", "ndr_rescue.db"))
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    tms_client = TMSClient(
+        os.getenv("TMS_BASE_URL", "http://localhost:8080"),
+        os.getenv("TMS_API_KEY", ""),
+    )
+    poller = NDRPoller(tms_client, storage=storage)
+    worker = OutboxWorker(storage, tms_client)
+    poll_task = asyncio.create_task(_poll_forever(poller))
+    worker_task = asyncio.create_task(worker.run_forever())
+    app.state.tms_client = tms_client
+    try:
+        yield
+    finally:
+        poller._seen.clear()
+        worker.stop()
+        poll_task.cancel()
+        worker_task.cancel()
+        await tms_client.close()
+
+
+async def _poll_forever(poller: NDRPoller) -> None:
+    import asyncio
+    while True:
+        try:
+            await poller.poll_once()
+        except Exception:
+            pass
+        await asyncio.sleep(float(os.getenv("TMS_POLL_INTERVAL_SECONDS", "30")))
+
+
+app = FastAPI(title="Dellivery NDR Rescue API", version="0.1.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[origin.strip() for origin in os.getenv("CORS_ORIGINS", "*").split(",") if origin.strip()],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-storage = Storage(os.getenv("DB_PATH", "ndr_rescue.db"))
 redactor = PIIRedactor()
 state_machine = NDRStateMachine()
 llm_extractor = GeminiIntentExtractor()
@@ -66,6 +106,19 @@ class ChatWebhookPayload(BaseModel):
 class TakeoverPayload(BaseModel):
     active: bool
 
+
+class EvalConversationPayload(BaseModel):
+    ndr_id: str
+    reason_code: str = "CUSTOMER_NOT_REACHABLE"
+    attempt_no: int = 1
+    customer_name: str | None = None
+    customer_phone: str | None = None
+    address_line1: str | None = None
+
+
+class EvalMessagePayload(BaseModel):
+    message: str
+
 @app.get("/")
 def root() -> dict[str, str]:
     return {"status": "ok", "docs": "/docs"}
@@ -102,6 +155,43 @@ def toggle_takeover(ndr_id: str, body: TakeoverPayload) -> dict[str, Any]:
     return {"ndr_id": ndr_id, "human_takeover": body.active}
 
 
+def _eval_enabled() -> bool:
+    return os.getenv("EVAL_ENDPOINTS_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
+
+
+@app.post("/api/eval/conversations")
+async def create_eval_conversation(payload: EvalConversationPayload) -> dict[str, Any]:
+    if not _eval_enabled():
+        raise HTTPException(status_code=404, detail="Not found")
+    storage.upsert_case(
+        ndr_id=payload.ndr_id,
+        attempt_no=payload.attempt_no,
+        reason_code=payload.reason_code,
+        state=State.AWAITING_INPUT.value,
+        customer_name=payload.customer_name,
+        customer_phone=payload.customer_phone,
+        address_line1=payload.address_line1,
+    )
+    return {"id": payload.ndr_id, "ndr_id": payload.ndr_id, "state": State.AWAITING_INPUT.value}
+
+
+@app.post("/api/eval/conversations/{conversation_id}/messages")
+async def send_eval_message(conversation_id: str, payload: EvalMessagePayload) -> dict[str, Any]:
+    if not _eval_enabled():
+        raise HTTPException(status_code=404, detail="Not found")
+    case = storage.get_case(conversation_id)
+    if not case:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return await chat_webhook(
+        ChatWebhookPayload(
+            ndr_id=conversation_id,
+            message=payload.message,
+            attempt_no=int(case["attempt_no"]),
+            reason_code=str(case["reason_code"]),
+        )
+    )
+
+
 @app.post("/webhook/chat")
 async def chat_webhook(payload: ChatWebhookPayload) -> dict[str, Any]:
     # 1. Ensure case exists in SQLite
@@ -120,7 +210,12 @@ async def chat_webhook(payload: ChatWebhookPayload) -> dict[str, Any]:
 
     assert case is not None
 
-    # 2. Respect active human takeover
+    # 2. Respect opt-outs and active human takeover
+    phone = case.get("customer_phone") or payload.customer_phone or ""
+    if phone and storage.is_phone_opted_out(phone):
+        storage.add_message(payload.ndr_id, "customer", payload.message, payload.message)
+        return {"ndr_id": payload.ndr_id, "state": State.OPTED_OUT.value, "reply": None, "opted_out": True}
+
     if case.get("human_takeover"):
         storage.add_message(payload.ndr_id, "customer", payload.message, payload.message)
         return {"ndr_id": payload.ndr_id, "state": case["state"], "reply": None, "human_takeover": True}
@@ -157,7 +252,13 @@ async def chat_webhook(payload: ChatWebhookPayload) -> dict[str, Any]:
         return {"ndr_id": payload.ndr_id, "state": transition.new_state.value, "reply": reply}
 
     # 5. Structured LLM extraction on sanitized text only
-    extracted = await llm_extractor.extract(redacted.sanitized_text, reason_code=ctx.reason_code.value)
+    try:
+        extracted = await llm_extractor.extract(
+            redacted.sanitized_text,
+            reason_code=ctx.reason_code.value,
+        )
+    except Exception:
+        extracted = extract_rule_based(redacted.sanitized_text)
     if extracted.new_address:
         extracted.new_address = redacted.rehydrate(extracted.new_address)
     if extracted.new_pincode:
@@ -165,9 +266,12 @@ async def chat_webhook(payload: ChatWebhookPayload) -> dict[str, Any]:
 
     # 6. Deterministic state transition
     transition = state_machine.process_intent(ctx, extracted)
+    persisted_state = transition.new_state
+    if transition.tms_action and transition.tms_action.get("action") not in {"pincode_check"}:
+        persisted_state = State.WRITE_PENDING
     storage.update_case_state(
         payload.ndr_id,
-        transition.new_state.value,
+        persisted_state.value,
         language=ctx.language,
         reminder_sent=ctx.reminder_sent,
         never_ordered_asked=ctx.never_ordered_asked,
@@ -191,3 +295,8 @@ async def chat_webhook(payload: ChatWebhookPayload) -> dict[str, Any]:
         "reply": safe_reply,
         "tms_action": transition.tms_action,
     }
+
+
+_frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+if _frontend_dist.exists():
+    app.mount("/", StaticFiles(directory=str(_frontend_dist), html=True), name="frontend")

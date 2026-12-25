@@ -12,9 +12,9 @@ import httpx
 class TokenBucketRateLimiter:
     """Async token-bucket limiter shared across poller and write workers."""
 
-    def __init__(self, rate_per_minute: int = 30) -> None:
-        self.capacity = float(rate_per_minute)
-        self.tokens = float(rate_per_minute)
+    def __init__(self, rate_per_minute: int = 25, burst: int = 5) -> None:
+        self.capacity = float(burst)
+        self.tokens = float(burst)
         self.refill_rate = rate_per_minute / 60.0  # tokens per second
         self.last_refill = time.monotonic()
         self._lock = asyncio.Lock()
@@ -56,7 +56,7 @@ class TMSClient:
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
-        self.rate_limiter = rate_limiter or TokenBucketRateLimiter(rate_per_minute=30)
+        self.rate_limiter = rate_limiter or TokenBucketRateLimiter(rate_per_minute=25, burst=5)
         self.max_retries = max_retries
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
@@ -99,11 +99,24 @@ class TMSClient:
                     )
                 resp.raise_for_status()
                 return resp.json() if resp.content else {}
-            except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+            except httpx.TransportError as exc:
                 last_exc = exc
                 if attempt == self.max_retries:
                     break
                 backoff = min(2 ** (attempt - 1), 8)
+                await asyncio.sleep(backoff)
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if status not in {429, 500, 502, 503, 504}:
+                    raise RuntimeError(f"TMS returned HTTP {status}") from exc
+                last_exc = exc
+                if attempt == self.max_retries:
+                    break
+                retry_after = exc.response.headers.get("Retry-After")
+                try:
+                    backoff = float(retry_after) if retry_after else min(2 ** (attempt - 1), 8)
+                except ValueError:
+                    backoff = min(2 ** (attempt - 1), 8)
                 await asyncio.sleep(backoff)
 
         raise RuntimeError(f"TMS {method} {path} failed after {self.max_retries} attempts") from last_exc
@@ -114,6 +127,9 @@ class TMSClient:
             "/ndr/events",
             params={"page": page, "page_size": page_size},
         )
+
+    async def fetch_shipment(self, ndr_id: str) -> dict[str, Any]:
+        return await self._request_with_retry("GET", f"/ndr/{ndr_id}")
 
     async def check_pincode(self, pincode: str) -> dict[str, Any]:
         return await self._request_with_retry(

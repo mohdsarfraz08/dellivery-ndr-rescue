@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import date
 
 import httpx
@@ -86,3 +87,34 @@ class GeminiIntentExtractor:
             new_pincode=parsed.get("new_pincode"),
             confidence=float(parsed.get("confidence", 0.0)),
         )
+
+
+def extract_rule_based(message: str) -> ExtractedIntent:
+    text = message.lower()
+    intent = "unclear"
+    if re.search(r"\b(refund|discount|cashback)\b", text):
+        intent = "unclear"
+    elif re.search(r"\babuse|fight|idiot|stupid\b", text):
+        intent = "abuse"
+    elif re.search(r"\bnever ordered|cancel parcel|don't want\b", text):
+        intent = "never_ordered"
+    elif re.search(r"\baddress|house|flat|landmark|pincode\b", text):
+        intent = "update_address"
+    elif re.search(r"\bprepaid|pay now|payment link\b", text):
+        intent = "prepaid_link"
+    elif re.search(r"\b(deliver|delivery|reschedule|tomorrow|today|morning|afternoon|evening)\b", text):
+        intent = "reschedule"
+
+    date_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", text)
+    slot_match = next((slot for slot in ("morning", "afternoon", "evening") if slot in text), None)
+    pincode_match = re.search(r"\b([1-9]\d{5})\b", text)
+    address_match = re.search(r"(?:house|flat|h\s*no|landmark)\s*[^,]*", text, re.I)
+    return ExtractedIntent(
+        intent=intent,
+        detected_language="ta" if re.search(r"[அ-ஹ]", message) else "hi" if re.search(r"[ऀ-ॿ]", message) else "en",
+        preferred_date=date_match.group(1) if date_match else None,
+        preferred_slot=slot_match,
+        new_address=address_match.group(0).strip() if address_match else None,
+        new_pincode=pincode_match.group(1) if pincode_match else None,
+        confidence=0.8 if intent != "unclear" else 0.5,
+    )

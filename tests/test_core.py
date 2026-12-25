@@ -113,3 +113,18 @@ def test_idempotency_key_is_deterministic():
     assert build_idempotency_key("NDR-1", "reschedule", p1) == build_idempotency_key(
         "NDR-1", "reschedule", p2
     )
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["Please stop by tomorrow", "कल से मैसेज मत भेजना", "நாளை நிறுத்து"],
+)
+def test_opt_out_requires_immediate_request(message: str):
+    assert PolicyGuard.is_opt_out(message) is False
+
+
+def test_unicode_digits_are_redacted_before_llm():
+    redactor = PIIRedactor()
+    result = redactor.redact("मेरा फोन ९८७६५४३२१० है")
+    assert "९" not in result.sanitized_text
+    assert "[PHONE_" in result.sanitized_text

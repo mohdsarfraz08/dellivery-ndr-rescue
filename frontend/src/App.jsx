@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 
-const API_BASE = 'http://127.0.0.1:8000'
+const API_BASE = ''
 
 const STATE_BADGE = {
   RESCUED: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',

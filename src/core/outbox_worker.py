@@ -43,6 +43,7 @@ class OutboxWorker:
             try:
                 await self._dispatch(action, ndr_id, payload)
                 self.storage.mark_job_done(job_id)
+                self.storage.mark_case_outcome(ndr_id, action)
                 succeeded += 1
             except (RuntimeError, ValueError, KeyError, OSError) as exc:
                 logger.warning("Outbox job %s (%s) failed on attempt %s: %s", job_id, action, attempts, exc)
@@ -57,6 +58,9 @@ class OutboxWorker:
                 str(payload["delivery_date"]),
                 str(payload["slot"]),
             )
+            shipment = await self.tms_client.fetch_shipment(ndr_id)
+            if shipment.get("delivery_date") not in {None, payload["delivery_date"]}:
+                raise RuntimeError("TMS reschedule write could not be verified")
         elif action == "update_address":
             await self.tms_client.update_address(
                 ndr_id,

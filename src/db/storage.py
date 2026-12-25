@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -67,7 +68,24 @@ class Storage:
                     next_retry_at TEXT DEFAULT CURRENT_TIMESTAMP,
                     created_at TEXT DEFAULT CURRENT_TIMESTAMP
                 );
+
+                CREATE TABLE IF NOT EXISTS seen_ndr_events (
+                    ndr_id TEXT NOT NULL,
+                    attempt_no INTEGER NOT NULL,
+                    seen_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (ndr_id, attempt_no)
+                );
                 """
+            )
+            existing_outbox_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(outbox_jobs)").fetchall()
+            }
+            if "idempotency_key" not in existing_outbox_columns:
+                conn.execute("ALTER TABLE outbox_jobs ADD COLUMN idempotency_key TEXT")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_reschedule_attempt "
+                "ON outbox_jobs(ndr_id, action, idempotency_key) "
+                "WHERE action = 'reschedule'"
             )
 
     def upsert_case(
@@ -172,16 +190,40 @@ class Storage:
                 "INSERT OR IGNORE INTO opt_outs (phone, ndr_id) VALUES (?, ?)", (phone, ndr_id)
             )
 
+    def is_ndr_event_seen(self, ndr_id: str, attempt_no: int) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM seen_ndr_events WHERE ndr_id = ? AND attempt_no = ?",
+                (ndr_id, attempt_no),
+            ).fetchone()
+            return row is not None
+
+    def mark_ndr_event_seen(self, ndr_id: str, attempt_no: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO seen_ndr_events (ndr_id, attempt_no) VALUES (?, ?)",
+                (ndr_id, attempt_no),
+            )
+
     def is_phone_opted_out(self, phone: str) -> bool:
         with self._connect() as conn:
             row = conn.execute("SELECT 1 FROM opt_outs WHERE phone = ?", (phone,)).fetchone()
             return row is not None
 
     def enqueue_job(self, ndr_id: str, action: str, payload: dict[str, Any]) -> int:
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        payload_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+        idempotency_key = f"{ndr_id}:{action}:{payload_hash}"
         with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM outbox_jobs WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+            if existing:
+                return int(existing["id"])
             cur = conn.execute(
-                "INSERT INTO outbox_jobs (ndr_id, action, payload_json) VALUES (?, ?, ?)",
-                (ndr_id, action, json.dumps(payload)),
+                "INSERT INTO outbox_jobs "
+                "(ndr_id, action, payload_json, idempotency_key) VALUES (?, ?, ?, ?)",
+                (ndr_id, action, json.dumps(payload), idempotency_key),
             )
             return int(cur.lastrowid)
 
@@ -200,6 +242,18 @@ class Storage:
     def mark_job_done(self, job_id: int) -> None:
         with self._connect() as conn:
             conn.execute("UPDATE outbox_jobs SET status = 'DONE' WHERE id = ?", (job_id,))
+
+    def mark_case_outcome(self, ndr_id: str, action: str) -> None:
+        state = "RESCUED"
+        if action == "mark_rto":
+            state = "RTO"
+        elif action == "opt_out":
+            state = "OPTED_OUT"
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE ndr_cases SET state = ?, updated_at = CURRENT_TIMESTAMP WHERE ndr_id = ?",
+                (state, ndr_id),
+            )
 
     def mark_job_retry(self, job_id: int, attempts: int, error: str, max_attempts: int = 5) -> None:
         status = "FAILED" if attempts >= max_attempts else "PENDING"

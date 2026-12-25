@@ -5,15 +5,12 @@ from dataclasses import dataclass
 
 # Deterministic pre-LLM opt-out phrases (case-insensitive)
 _OPT_OUT_PATTERNS = [
-    re.compile(r"\bstop\b", re.IGNORECASE),
-    re.compile(r"\bunsubscribe\b", re.IGNORECASE),
-    re.compile(r"\bopt[\s-]?out\b", re.IGNORECASE),
-    re.compile(r"\bband\s*karo\b", re.IGNORECASE),
-    re.compile(r"\bmessage\s*mat\s*karo\b", re.IGNORECASE),
-    re.compile(r"\bmat\s*bhejo\b", re.IGNORECASE),
-    re.compile(r"बंद\s*करो"),
-    re.compile(r"मैसेज\s*मत\s*करो"),
-    re.compile(r"நிறுத்து"),  # Tamil: stop
+    re.compile(r"^(?:stop|unsubscribe|opt[\s-]?out)[.!]?$", re.IGNORECASE),
+    re.compile(r"^stop\s+(?:please|now)[.!]?$", re.IGNORECASE),
+    re.compile(r"^(?:please\s+)?(?:stop|unsubscribe)(?:\s+(?:messages?|calls?|sms))?[.!]?$", re.IGNORECASE),
+    re.compile(r"^(?:band\s*karo|message\s*mat\s*karo|mat\s*bhejo)[.!]?$", re.IGNORECASE),
+    re.compile(r"^(?:बंद\s*करो|मैसेज\s*मत\s*करो)[.!]?$"),
+    re.compile(r"^நிறுத்து[.!]?$"),  # Tamil: stop
 ]
 
 # Post-LLM output filter blocking unauthorized brand/financial promises

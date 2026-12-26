@@ -7,6 +7,7 @@ import logging
 import os
 import uuid
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -94,7 +95,7 @@ _REPLY_TEMPLATES: dict[str, str] = {
     "confirm_reschedule": "Please confirm: should we reschedule this delivery for the requested date and slot?",
     "confirm_address": "Please confirm the corrected address and pincode before I update the shipment.",
     "confirm_prepaid": "Please confirm that you want to switch this shipment to prepaid.",
-    "confirm_rto": "Please confirm that you want to return this shipment.",
+    "confirm_rto": "Please confirm that you want to return this shipment. It will go back to the seller and will not be delivered. Reply yes or no.",
     "opt_out_confirmed": "You have been opted out of further delivery messages. Thank you.",
     "reminder_nudge": "Hi, please reply with your preferred delivery date (within 3 days, excluding Sunday) and slot (morning/afternoon/evening).",
     "escalate_no_reply": "We didn't hear back, so a support agent from our team will reach out shortly.",
@@ -115,6 +116,23 @@ _REPLY_TEMPLATES: dict[str, str] = {
     "reschedule_confirmed": "Done! Your delivery has been rescheduled and queued with our courier partner.",
     "safe_fallback": "Thank you for your reply. Our Gurugram support desk will assist you with the next steps.",
 }
+
+
+def _reply_text(reply_key: str, pending: dict[str, Any] | None) -> str:
+    """Name what the customer is approving, so a wrong value can be caught."""
+    if pending and reply_key == "confirm_reschedule":
+        day = date.fromisoformat(str(pending["delivery_date"]))
+        return (
+            f"Please confirm: deliver on {day:%A}, {day.day} {day:%B}, "
+            f"in the {pending['slot']}? Reply yes or no."
+        )
+    if pending and reply_key == "confirm_address":
+        parts = [str(pending.get("address") or "")]
+        if pending.get("landmark"):
+            parts.append(f"landmark: {pending['landmark']}")
+        parts.append(f"pincode {pending.get('pincode')}")
+        return f"Please confirm your new address: {', '.join(parts)}. Reply yes or no."
+    return _REPLY_TEMPLATES.get(reply_key, _REPLY_TEMPLATES["safe_fallback"])
 
 
 class ChatWebhookPayload(BaseModel):
@@ -379,8 +397,9 @@ async def send_eval_message(conversation_id: str, payload: EvalMessagePayload) -
         pending_action=ctx.pending_action,
         clear_pending_action=ctx.pending_action is None,
     )
-    raw_reply = _REPLY_TEMPLATES.get(transition.reply_key, _REPLY_TEMPLATES["safe_fallback"])
-    storage.add_message(conversation_id, "bot", raw_reply, raw_reply)
+    raw_reply = _reply_text(transition.reply_key, ctx.pending_action)
+    log_text = _REPLY_TEMPLATES.get(transition.reply_key, _REPLY_TEMPLATES["safe_fallback"])
+    storage.add_message(conversation_id, "bot", log_text, raw_reply)
     return {"messages": [{"text": raw_reply}]}
 
 
@@ -525,10 +544,11 @@ async def chat_webhook(payload: ChatWebhookPayload) -> dict[str, Any]:
             storage.enqueue_job(payload.ndr_id, action_name, action_payload)
 
     # 7. Post-LLM policy guard check on outgoing message
-    raw_reply = _REPLY_TEMPLATES.get(transition.reply_key, _REPLY_TEMPLATES["safe_fallback"])
+    raw_reply = _reply_text(transition.reply_key, ctx.pending_action)
+    log_text = _REPLY_TEMPLATES.get(transition.reply_key, _REPLY_TEMPLATES["safe_fallback"])
     guard = PolicyGuard.validate_outgoing_message(raw_reply)
     safe_reply = raw_reply if guard.is_safe else _REPLY_TEMPLATES["safe_fallback"]
-    storage.add_message(payload.ndr_id, "bot", safe_reply, safe_reply)
+    storage.add_message(payload.ndr_id, "bot", log_text, safe_reply)
 
     return {
         "ndr_id": payload.ndr_id,

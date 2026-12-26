@@ -164,6 +164,26 @@ def parse_address(message: str) -> dict[str, str] | None:
     }
 
 
+# Refusal leads to a return, so match only explicit phrases.
+_REFUSE = re.compile(
+    r"(?:don'?t|do not) deliver (?:it\b|this\b|the parcel)|"
+    r"(?:don'?t|do not) (?:want|need) (?:it\b|(?:this |the |my )?(?:parcel|order|item|package))"
+    r"|\bcancel (?:it\b|(?:this |the |my )?(?:parcel|order|item|package))"
+    r"|(?:parcel|order|saman) (?:nahi|nahin) chahiye|wapas (?:kar|bhej)"
+    r"|(?:पार्सल|ऑर्डर|सामान) नहीं चाहिए|वापस (?:कर|भेज)|பார்சல் வேண்டாம்",
+    re.IGNORECASE,
+)
+_NEVER_ORDERED = re.compile(
+    r"(?<!don't )(?<!not )\breturn (?:it\b|(?:this |the |my )?(?:parcel|order|item|package))|"
+    r"never ordered|did(?:n'?t| not) order|order nahi kiya|ऑर्डर नहीं किया|ஆர்டர் செய்யவில்லை",
+    re.IGNORECASE,
+)
+_DENY = re.compile(
+    r"^\s*(?:no|nope|nahi|nahin|wrong|नहीं|गलत|இல்லை)(?=$|[\s,.!])|\bnot (?:correct|right)\b",
+    re.IGNORECASE,
+)
+
+
 def extract_rule_based(
     message: str,
     today: date | None = None,
@@ -171,20 +191,12 @@ def extract_rule_based(
 ) -> ExtractedIntent:
     text = message.lower()
     intent = "unclear"
-    if re.search(r"^\s*(?:no|नहीं|வேண்டாம்)\s*[.!]?$", text, re.IGNORECASE):
-        intent = "deny"
-    elif re.search(
-        r"(?:don't|do\s*not|मत|नहीं).*?(?:deliver|delivery|भेज|चाहिए)",
-        text,
-        re.IGNORECASE,
-    ) or re.search(r"\b(?:i\s+)?don't\s+want\b.*\b(?:this\s+)?parcel\b", text, re.IGNORECASE):
-        intent = "refuse"
-    elif re.search(r"\b(?:please\s+)?return\b.*\b(?:parcel|shipment|package|item)\b", text, re.IGNORECASE) or re.search(
-        r"(?:never|not|नहीं|வேண்டாம்).*?(?:want|order|ordered|चाहिए|வாங்க)",
-        text,
-        re.IGNORECASE,
-    ):
+    if _NEVER_ORDERED.search(text):
         intent = "never_ordered"
+    elif _REFUSE.search(text):
+        intent = "refuse"
+    elif _DENY.search(text):
+        intent = "deny"
     elif re.search(
         r"(?:\byes\b|\bhaan\b|\bha\b|\bhaanji\b|\bsahi\b|\bcorrect\b|हाँ|हां|ஆம்|சரி)",
         text,
@@ -195,12 +207,6 @@ def extract_rule_based(
         intent = "unclear"
     elif re.search(r"\babuse|fight|idiot|stupid\b", text):
         intent = "abuse"
-    elif re.search(
-        r"(?:never ordered|cancel parcel|don't want|नहीं चाहिए|வாங்க விரும்ப)",
-        text,
-        re.IGNORECASE,
-    ):
-        intent = "never_ordered"
     elif re.search(r"\b(?:want|wants|still want|deliver|delivery)\b.*\b(?:deliver|delivery|yes|want)\b", text):
         intent = "accept_delivery"
     elif re.search(r"(?:\baddress\b|\bhouse\b|\bflat\b|\blandmark\b|\bpincode\b|पता|मुकावर|முகவரி)", text, re.IGNORECASE):

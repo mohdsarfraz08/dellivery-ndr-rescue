@@ -118,6 +118,12 @@ class NDRStateMachine:
         if ctx.language is None and extracted.detected_language:
             ctx.language = extracted.detected_language
 
+        # A customer who names a delivery day or slot wants the parcel.
+        if extracted.intent in {"refuse", "never_ordered"} and (
+            extracted.preferred_date or extracted.preferred_slot
+        ):
+            extracted.intent = "reschedule"
+
         if ctx.state == State.AWAITING_CONFIRM:
             confirm_intent = extracted.intent in {"confirm", "yes"}
             deny_intent = extracted.intent in {"deny", "no"}
@@ -140,7 +146,11 @@ class NDRStateMachine:
             if deny_intent:
                 ctx.pending_action = None
                 ctx.state = State.AWAITING_INPUT
-                return TransitionResult(
+                if extracted.preferred_date or extracted.preferred_slot:
+                    # "No, make it morning": ask about the new request.
+                    extracted.intent = "reschedule"
+                else:
+                    return TransitionResult(
                     new_state=State.AWAITING_INPUT,
                     reply_key="safe_fallback",
                 )

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 from typing import Any
 
@@ -9,7 +9,9 @@ from typing import Any
 class State(str, Enum):
     INITIATED = "INITIATED"
     AWAITING_INPUT = "AWAITING_INPUT"
+    AWAITING_CONFIRM = "AWAITING_CONFIRM"
     VALIDATING = "VALIDATING"
+    WRITE_PENDING = "WRITE_PENDING"
     RESCUED = "RESCUED"
     RTO = "RTO"
     OPTED_OUT = "OPTED_OUT"
@@ -36,6 +38,8 @@ class ExtractedIntent:
     preferred_date: str | None = None  # YYYY-MM-DD
     preferred_slot: str | None = None  # morning | afternoon | evening
     new_address: str | None = None
+    new_landmark: str | None = None
+    new_city: str | None = None
     new_pincode: str | None = None
     confidence: float = 0.0
 
@@ -70,7 +74,7 @@ def validate_delivery_date(raw_date: str | None, today: date | None = None) -> t
     except ValueError:
         return False, "invalid_date_format"
 
-    base = today or date.today()
+    base = today or datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
     if target < base or target > base + timedelta(days=3):
         return False, "date_out_of_window"
     if target.weekday() == 6:  # Sunday
@@ -114,6 +118,43 @@ class NDRStateMachine:
         if ctx.language is None and extracted.detected_language:
             ctx.language = extracted.detected_language
 
+        # A customer who names a delivery day or slot wants the parcel.
+        if extracted.intent in {"refuse", "never_ordered"} and (
+            extracted.preferred_date or extracted.preferred_slot
+        ):
+            extracted.intent = "reschedule"
+
+        if ctx.state == State.AWAITING_CONFIRM:
+            confirm_intent = extracted.intent in {"confirm", "yes"}
+            deny_intent = extracted.intent in {"deny", "no"}
+            if confirm_intent:
+                action = ctx.pending_action
+                if action:
+                    ctx.state = State.WRITE_PENDING
+                    ctx.pending_action = None
+                    reply_key = {
+                        "reschedule": "reschedule_confirmed",
+                        "update_address": "address_updated",
+                        "send_prepaid_link": "prepaid_link_sent",
+                        "mark_rto": "rto_confirmed",
+                    }.get(action["action"], "safe_fallback")
+                    return TransitionResult(
+                        new_state=State.WRITE_PENDING,
+                        reply_key=reply_key,
+                        tms_action=action,
+                    )
+            if deny_intent:
+                ctx.pending_action = None
+                ctx.state = State.AWAITING_INPUT
+                if extracted.preferred_date or extracted.preferred_slot:
+                    # "No, make it morning": ask about the new request.
+                    extracted.intent = "reschedule"
+                else:
+                    return TransitionResult(
+                    new_state=State.AWAITING_INPUT,
+                    reply_key="safe_fallback",
+                )
+
         # Abuse: one polite closing message, then escalate
         if extracted.intent == "abuse":
             ctx.state = State.ESCALATED
@@ -134,20 +175,44 @@ class NDRStateMachine:
 
         # Refusal / Never ordered flow
         if ctx.reason_code == ReasonCode.CUSTOMER_REFUSED or extracted.intent in {"refuse", "never_ordered"}:
+            if extracted.intent in {"accept_delivery", "wants_delivery", "reschedule"}:
+                ctx.reason_code = ReasonCode.CUSTOMER_NOT_REACHABLE
+                ctx.state = State.AWAITING_INPUT
             if extracted.intent == "never_ordered" and not ctx.never_ordered_asked:
                 ctx.never_ordered_asked = True
-                ctx.state = State.AWAITING_INPUT
-                return TransitionResult(new_state=State.AWAITING_INPUT, reply_key="ask_family_member")
-            ctx.state = State.RTO
-            ctx.pending_action = {"action": "mark_rto", "ndr_id": ctx.ndr_id}
-            return TransitionResult(
-                new_state=State.RTO,
-                reply_key="rto_confirmed",
-                tms_action=ctx.pending_action,
-            )
+                ctx.state = State.AWAITING_CONFIRM
+                ctx.pending_action = {
+                    "action": "mark_rto",
+                    "ndr_id": ctx.ndr_id,
+                    "attempt_no": ctx.attempt_no,
+                }
+                return TransitionResult(
+                    new_state=State.AWAITING_CONFIRM,
+                    reply_key="confirm_rto",
+                )
+            if extracted.intent == "refuse":
+                ctx.state = State.AWAITING_CONFIRM
+                ctx.pending_action = {
+                    "action": "mark_rto",
+                    "ndr_id": ctx.ndr_id,
+                    "attempt_no": ctx.attempt_no,
+                }
+                return TransitionResult(
+                    new_state=State.AWAITING_CONFIRM,
+                    reply_key="confirm_rto",
+                )
 
         # Address issue flow
         if ctx.reason_code == ReasonCode.ADDRESS_ISSUE or extracted.intent == "update_address":
+            if ctx.pending_action and ctx.pending_action.get("action") == "update_address":
+                if not extracted.new_address:
+                    extracted.new_address = ctx.pending_action.get("address")
+                if not extracted.new_landmark:
+                    extracted.new_landmark = ctx.pending_action.get("landmark")
+                if not extracted.new_pincode:
+                    extracted.new_pincode = ctx.pending_action.get("pincode")
+                if not extracted.new_city:
+                    extracted.new_city = ctx.pending_action.get("city")
             if not extracted.new_address or not extracted.new_pincode:
                 ctx.state = State.AWAITING_INPUT
                 return TransitionResult(new_state=State.AWAITING_INPUT, reply_key="ask_address_details")
@@ -159,33 +224,44 @@ class NDRStateMachine:
                     tms_action={"action": "pincode_check", "pincode": extracted.new_pincode},
                 )
             if not pincode_serviceable:
-                ctx.state = State.ESCALATED
+                ctx.state = State.AWAITING_INPUT
+                ctx.pending_action = {
+                    "action": "update_address",
+                    "ndr_id": ctx.ndr_id,
+                    "attempt_no": ctx.attempt_no,
+                    "address": extracted.new_address,
+                    "pincode": extracted.new_pincode,
+                    "landmark": extracted.new_landmark or "",
+                    "city": extracted.new_city or "",
+                }
                 return TransitionResult(
-                    new_state=State.ESCALATED,
-                    reply_key="escalate_unserviceable_pincode",
+                    new_state=State.AWAITING_INPUT,
+                    reply_key="ask_address_details",
                     reason="unserviceable_pincode",
                 )
-            ctx.state = State.RESCUED
+            ctx.state = State.AWAITING_CONFIRM
             ctx.pending_action = {
                 "action": "update_address",
                 "ndr_id": ctx.ndr_id,
+                "attempt_no": ctx.attempt_no,
                 "address": extracted.new_address,
                 "pincode": extracted.new_pincode,
+                "landmark": extracted.new_landmark or "",
+                "city": extracted.new_city or "",
             }
             return TransitionResult(
-                new_state=State.RESCUED,
-                reply_key="address_updated",
-                tms_action=ctx.pending_action,
+                new_state=State.AWAITING_CONFIRM,
+                reply_key="confirm_address",
+                reason="confirm_address",
             )
 
         # COD not ready -> prepaid link option
         if ctx.reason_code == ReasonCode.COD_NOT_READY and extracted.intent == "prepaid_link":
-            ctx.state = State.RESCUED
+            ctx.state = State.AWAITING_CONFIRM
             ctx.pending_action = {"action": "send_prepaid_link", "ndr_id": ctx.ndr_id}
             return TransitionResult(
-                new_state=State.RESCUED,
-                reply_key="prepaid_link_sent",
-                tms_action=ctx.pending_action,
+                new_state=State.AWAITING_CONFIRM,
+                reply_key="confirm_prepaid",
             )
 
         # Default reschedule flow (CUSTOMER_NOT_REACHABLE, FUTURE_DELIVERY_REQUESTED, COD_NOT_READY reschedule)
@@ -199,15 +275,15 @@ class NDRStateMachine:
             ctx.state = State.AWAITING_INPUT
             return TransitionResult(new_state=State.AWAITING_INPUT, reply_key="ask_valid_slot")
 
-        ctx.state = State.RESCUED
+        ctx.state = State.AWAITING_CONFIRM
         ctx.pending_action = {
             "action": "reschedule",
             "ndr_id": ctx.ndr_id,
+            "attempt_no": ctx.attempt_no,
             "delivery_date": extracted.preferred_date,
             "slot": slot,
         }
         return TransitionResult(
-            new_state=State.RESCUED,
-            reply_key="reschedule_confirmed",
-            tms_action=ctx.pending_action,
+            new_state=State.AWAITING_CONFIRM,
+            reply_key="confirm_reschedule",
         )

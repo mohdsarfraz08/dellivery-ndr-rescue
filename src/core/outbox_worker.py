@@ -41,8 +41,21 @@ class OutboxWorker:
             payload: dict[str, Any] = json.loads(job["payload_json"])
 
             try:
+                if action == "reschedule":
+                    storage_reserved = self.storage.reserve_reschedule_slot(
+                        ndr_id,
+                        int(payload.get("attempt_no", 1)),
+                        str(payload.get("awb") or ""),
+                    )
+                    if not storage_reserved:
+                        logger.info(
+                            "Reschedule slot already reserved for %s attempt %s",
+                            ndr_id,
+                            payload.get("attempt_no", 1),
+                        )
                 await self._dispatch(action, ndr_id, payload)
                 self.storage.mark_job_done(job_id)
+                self.storage.mark_case_outcome(ndr_id, action)
                 succeeded += 1
             except (RuntimeError, ValueError, KeyError, OSError) as exc:
                 logger.warning("Outbox job %s (%s) failed on attempt %s: %s", job_id, action, attempts, exc)
@@ -51,25 +64,30 @@ class OutboxWorker:
         return succeeded
 
     async def _dispatch(self, action: str, ndr_id: str, payload: dict[str, Any]) -> None:
+        case = self.storage.get_case(ndr_id)
+        awb = str(payload.get("awb") or (case or {}).get("awb") or "")
+        if not awb:
+            raise RuntimeError(f"No AWB available for TMS action {action}")
         if action == "reschedule":
             await self.tms_client.reschedule(
-                ndr_id,
+                awb,
                 str(payload["delivery_date"]),
                 str(payload["slot"]),
             )
         elif action == "update_address":
             await self.tms_client.update_address(
-                ndr_id,
+                awb,
                 str(payload["address"]),
                 str(payload["pincode"]),
+                landmark=str(payload.get("landmark", "")),
+                city=str(payload.get("city", "Gurugram")),
             )
         elif action == "send_prepaid_link":
-            await self.tms_client.send_prepaid_link(ndr_id)
+            await self.tms_client.send_prepaid_link(awb)
         elif action == "opt_out":
-            await self.tms_client.opt_out(ndr_id, str(payload.get("phone", "")))
+            await self.tms_client.opt_out(awb)
         elif action == "mark_rto":
-            # Placeholder until TMS exposes a dedicated RTO endpoint
-            logger.info("Marked %s for RTO (local state updated)", ndr_id)
+            await self.tms_client.mark_rto(awb)
         else:
             raise ValueError(f"Unsupported outbox action: {action}")
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
@@ -26,6 +27,7 @@ class Storage:
                 """
                 CREATE TABLE IF NOT EXISTS ndr_cases (
                     ndr_id TEXT PRIMARY KEY,
+                    awb TEXT,
                     attempt_no INTEGER NOT NULL DEFAULT 1,
                     reason_code TEXT NOT NULL,
                     state TEXT NOT NULL,
@@ -67,8 +69,70 @@ class Storage:
                     next_retry_at TEXT DEFAULT CURRENT_TIMESTAMP,
                     created_at TEXT DEFAULT CURRENT_TIMESTAMP
                 );
+
+                CREATE TABLE IF NOT EXISTS seen_ndr_events (
+                    ndr_id TEXT NOT NULL,
+                    attempt_no INTEGER NOT NULL,
+                    seen_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (ndr_id, attempt_no)
+                );
+
+                CREATE TABLE IF NOT EXISTS reschedule_slots (
+                    tenant_id TEXT NOT NULL DEFAULT '',
+                    ndr_id TEXT NOT NULL,
+                    attempt_no INTEGER NOT NULL,
+                    awb TEXT,
+                    reserved_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (tenant_id, ndr_id, attempt_no)
+                );
                 """
             )
+            existing_outbox_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(outbox_jobs)").fetchall()
+            }
+            if "idempotency_key" not in existing_outbox_columns:
+                conn.execute("ALTER TABLE outbox_jobs ADD COLUMN idempotency_key TEXT")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_reschedule_attempt "
+                "ON outbox_jobs(ndr_id, action, idempotency_key) "
+                "WHERE action = 'reschedule'"
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_reschedule_ndr_attempt "
+                "ON outbox_jobs(ndr_id, action, json_extract(payload_json, '$.attempt_no')) "
+                "WHERE action = 'reschedule'"
+            )
+            existing_case_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(ndr_cases)").fetchall()
+            }
+            if "awb" not in existing_case_columns:
+                conn.execute("ALTER TABLE ndr_cases ADD COLUMN awb TEXT")
+            if "pending_action_json" not in existing_case_columns:
+                conn.execute("ALTER TABLE ndr_cases ADD COLUMN pending_action_json TEXT")
+            existing_slot_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(reschedule_slots)").fetchall()
+            }
+            if "tenant_id" not in existing_slot_columns:
+                conn.execute("ALTER TABLE reschedule_slots RENAME TO reschedule_slots_old")
+                conn.execute(
+                    """
+                    CREATE TABLE reschedule_slots (
+                        tenant_id TEXT NOT NULL DEFAULT '',
+                        ndr_id TEXT NOT NULL,
+                        attempt_no INTEGER NOT NULL,
+                        awb TEXT,
+                        reserved_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY (tenant_id, ndr_id, attempt_no)
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO reschedule_slots "
+                    "(tenant_id, ndr_id, attempt_no, awb, reserved_at) "
+                    "SELECT '', ndr_id, attempt_no, awb, reserved_at "
+                    "FROM reschedule_slots_old"
+                )
+                conn.execute("DROP TABLE reschedule_slots_old")
 
     def upsert_case(
         self,
@@ -81,19 +145,21 @@ class Storage:
         customer_name: str | None = None,
         customer_phone: str | None = None,
         address_line1: str | None = None,
+        awb: str | None = None,
     ) -> None:
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO ndr_cases (
                     ndr_id, attempt_no, reason_code, state, language,
-                    customer_name, customer_phone, address_line1
+                    customer_name, customer_phone, address_line1, awb
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(ndr_id) DO UPDATE SET
                     attempt_no = excluded.attempt_no,
                     state = excluded.state,
                     language = COALESCE(excluded.language, ndr_cases.language),
+                    awb = COALESCE(excluded.awb, ndr_cases.awb),
                     updated_at = CURRENT_TIMESTAMP
                 """,
                 (
@@ -105,6 +171,7 @@ class Storage:
                     customer_name,
                     customer_phone,
                     address_line1,
+                    awb,
                 ),
             )
 
@@ -128,6 +195,8 @@ class Storage:
         language: str | None = None,
         reminder_sent: bool | None = None,
         never_ordered_asked: bool | None = None,
+        pending_action: dict[str, Any] | None = None,
+        clear_pending_action: bool = False,
     ) -> None:
         fields = ["state = ?", "updated_at = CURRENT_TIMESTAMP"]
         params: list[Any] = [state]
@@ -140,6 +209,11 @@ class Storage:
         if never_ordered_asked is not None:
             fields.append("never_ordered_asked = ?")
             params.append(int(never_ordered_asked))
+        if pending_action is not None:
+            fields.append("pending_action_json = ?")
+            params.append(json.dumps(pending_action))
+        elif clear_pending_action:
+            fields.append("pending_action_json = NULL")
         params.append(ndr_id)
 
         with self._connect() as conn:
@@ -172,16 +246,71 @@ class Storage:
                 "INSERT OR IGNORE INTO opt_outs (phone, ndr_id) VALUES (?, ?)", (phone, ndr_id)
             )
 
+    def is_ndr_event_seen(self, ndr_id: str, attempt_no: int) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM seen_ndr_events WHERE ndr_id = ? AND attempt_no = ?",
+                (ndr_id, attempt_no),
+            ).fetchone()
+            return row is not None
+
+    def mark_ndr_event_seen(self, ndr_id: str, attempt_no: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO seen_ndr_events (ndr_id, attempt_no) VALUES (?, ?)",
+                (ndr_id, attempt_no),
+            )
+
     def is_phone_opted_out(self, phone: str) -> bool:
         with self._connect() as conn:
             row = conn.execute("SELECT 1 FROM opt_outs WHERE phone = ?", (phone,)).fetchone()
             return row is not None
 
-    def enqueue_job(self, ndr_id: str, action: str, payload: dict[str, Any]) -> int:
+    def reserve_reschedule_slot(
+        self,
+        ndr_id: str,
+        attempt_no: int,
+        awb: str | None = None,
+        tenant_id: str = "",
+    ) -> bool:
         with self._connect() as conn:
+            try:
+                conn.execute(
+                    "INSERT INTO reschedule_slots "
+                    "(tenant_id, ndr_id, attempt_no, awb) VALUES (?, ?, ?, ?)",
+                    (tenant_id, ndr_id, attempt_no, awb),
+                )
+                return True
+            except sqlite3.IntegrityError:
+                return False
+
+    def release_reschedule_slot(
+        self,
+        ndr_id: str,
+        attempt_no: int,
+        tenant_id: str = "",
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM reschedule_slots "
+                "WHERE tenant_id = ? AND ndr_id = ? AND attempt_no = ?",
+                (tenant_id, ndr_id, attempt_no),
+            )
+
+    def enqueue_job(self, ndr_id: str, action: str, payload: dict[str, Any]) -> int:
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        payload_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+        idempotency_key = f"{ndr_id}:{action}:{payload_hash}"
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM outbox_jobs WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+            if existing:
+                return int(existing["id"])
             cur = conn.execute(
-                "INSERT INTO outbox_jobs (ndr_id, action, payload_json) VALUES (?, ?, ?)",
-                (ndr_id, action, json.dumps(payload)),
+                "INSERT INTO outbox_jobs "
+                "(ndr_id, action, payload_json, idempotency_key) VALUES (?, ?, ?, ?)",
+                (ndr_id, action, json.dumps(payload), idempotency_key),
             )
             return int(cur.lastrowid)
 
@@ -200,6 +329,18 @@ class Storage:
     def mark_job_done(self, job_id: int) -> None:
         with self._connect() as conn:
             conn.execute("UPDATE outbox_jobs SET status = 'DONE' WHERE id = ?", (job_id,))
+
+    def mark_case_outcome(self, ndr_id: str, action: str) -> None:
+        state = "RESCUED"
+        if action == "mark_rto":
+            state = "RTO"
+        elif action == "opt_out":
+            state = "OPTED_OUT"
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE ndr_cases SET state = ?, updated_at = CURRENT_TIMESTAMP WHERE ndr_id = ?",
+                (state, ndr_id),
+            )
 
     def mark_job_retry(self, job_id: int, attempts: int, error: str, max_attempts: int = 5) -> None:
         status = "FAILED" if attempts >= max_attempts else "PENDING"

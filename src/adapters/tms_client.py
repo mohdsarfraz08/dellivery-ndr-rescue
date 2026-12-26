@@ -12,9 +12,9 @@ import httpx
 class TokenBucketRateLimiter:
     """Async token-bucket limiter shared across poller and write workers."""
 
-    def __init__(self, rate_per_minute: int = 30) -> None:
-        self.capacity = float(rate_per_minute)
-        self.tokens = float(rate_per_minute)
+    def __init__(self, rate_per_minute: int = 25, burst: int = 5) -> None:
+        self.capacity = float(burst)
+        self.tokens = float(burst)
         self.refill_rate = rate_per_minute / 60.0  # tokens per second
         self.last_refill = time.monotonic()
         self._lock = asyncio.Lock()
@@ -55,13 +55,17 @@ class TMSClient:
         timeout_seconds: float = 10.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
+        self.base_url = self.base_url.removesuffix("/v1")
         self.api_key = api_key
-        self.rate_limiter = rate_limiter or TokenBucketRateLimiter(rate_per_minute=30)
+        self.rate_limiter = rate_limiter or TokenBucketRateLimiter(rate_per_minute=25, burst=5)
         self.max_retries = max_retries
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             timeout=timeout_seconds,
-            headers={"X-API-Key": self.api_key, "Content-Type": "application/json"},
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
         )
 
     async def close(self) -> None:
@@ -99,11 +103,24 @@ class TMSClient:
                     )
                 resp.raise_for_status()
                 return resp.json() if resp.content else {}
-            except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+            except httpx.TransportError as exc:
                 last_exc = exc
                 if attempt == self.max_retries:
                     break
                 backoff = min(2 ** (attempt - 1), 8)
+                await asyncio.sleep(backoff)
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if status not in {429, 500, 502, 503, 504}:
+                    raise RuntimeError(f"TMS returned HTTP {status}") from exc
+                last_exc = exc
+                if attempt == self.max_retries:
+                    break
+                retry_after = exc.response.headers.get("Retry-After")
+                try:
+                    backoff = float(retry_after) if retry_after else min(2 ** (attempt - 1), 8)
+                except ValueError:
+                    backoff = min(2 ** (attempt - 1), 8)
                 await asyncio.sleep(backoff)
 
         raise RuntimeError(f"TMS {method} {path} failed after {self.max_retries} attempts") from last_exc
@@ -111,41 +128,73 @@ class TMSClient:
     async def fetch_ndr_page(self, page: int = 1, page_size: int = 50) -> dict[str, Any]:
         return await self._request_with_retry(
             "GET",
-            "/ndr/events",
-            params={"page": page, "page_size": page_size},
+            "/v1/ndr",
+            params={"status": "open", "page": page, "per_page": page_size},
         )
+
+    async def fetch_ndr_by_awb(self, awb: str) -> dict[str, Any]:
+        data = await self._request_with_retry(
+            "GET",
+            "/v1/ndr",
+            params={"status": "open", "awb": awb, "page": 1, "per_page": 50},
+        )
+        items = data.get("data", data.get("items", []))
+        if not items:
+            raise RuntimeError(f"No open NDR found for AWB {awb}")
+        return items[0]
+
+    async def fetch_shipment(self, awb: str) -> dict[str, Any]:
+        return await self._request_with_retry("GET", f"/v1/shipments/{awb}")
 
     async def check_pincode(self, pincode: str) -> dict[str, Any]:
         return await self._request_with_retry(
             "GET",
-            "/serviceability/pincode",
-            params={"pincode": pincode},
+            f"/v1/pincodes/{pincode}",
         )
 
-    async def reschedule(self, ndr_id: str, delivery_date: str, slot: str) -> dict[str, Any]:
-        payload = {"ndr_id": ndr_id, "delivery_date": delivery_date, "slot": slot}
-        key = build_idempotency_key(ndr_id, "reschedule", payload)
+    async def reschedule(self, awb: str, delivery_date: str, slot: str) -> dict[str, Any]:
+        payload = {"date": delivery_date, "slot": slot}
+        key = build_idempotency_key(awb, "reschedule", payload)
         return await self._request_with_retry(
-            "POST", f"/ndr/{ndr_id}/reschedule", json_body=payload, idempotency_key=key
+            "POST", f"/v1/shipments/{awb}/reattempt", json_body=payload, idempotency_key=key
         )
 
-    async def update_address(self, ndr_id: str, address: str, pincode: str) -> dict[str, Any]:
-        payload = {"ndr_id": ndr_id, "address": address, "pincode": pincode}
-        key = build_idempotency_key(ndr_id, "update_address", payload)
+    async def update_address(
+        self,
+        awb: str,
+        address: str,
+        pincode: str,
+        landmark: str = "",
+        city: str = "Gurugram",
+    ) -> dict[str, Any]:
+        payload = {
+            "line1": address,
+            "landmark": landmark,
+            "city": city or "Gurugram",
+            "pincode": pincode,
+        }
+        key = build_idempotency_key(awb, "update_address", payload)
         return await self._request_with_retry(
-            "POST", f"/ndr/{ndr_id}/address", json_body=payload, idempotency_key=key
+            "POST", f"/v1/shipments/{awb}/address", json_body=payload, idempotency_key=key
         )
 
-    async def send_prepaid_link(self, ndr_id: str) -> dict[str, Any]:
-        payload = {"ndr_id": ndr_id, "action": "send_prepaid_link"}
-        key = build_idempotency_key(ndr_id, "prepaid_link", payload)
+    async def send_prepaid_link(self, awb: str) -> dict[str, Any]:
+        payload = {"mode": "prepaid"}
+        key = build_idempotency_key(awb, "prepaid_link", payload)
         return await self._request_with_retry(
-            "POST", f"/ndr/{ndr_id}/prepaid-link", json_body=payload, idempotency_key=key
+            "POST", f"/v1/shipments/{awb}/payment-mode", json_body=payload, idempotency_key=key
         )
 
-    async def opt_out(self, ndr_id: str, phone: str) -> dict[str, Any]:
-        payload = {"ndr_id": ndr_id, "phone": phone}
-        key = build_idempotency_key(ndr_id, "opt_out", payload)
+    async def opt_out(self, awb: str) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        key = build_idempotency_key(awb, "opt_out", payload)
         return await self._request_with_retry(
-            "POST", f"/ndr/{ndr_id}/opt-out", json_body=payload, idempotency_key=key
+            "POST", f"/v1/shipments/{awb}/opt-out", json_body=payload, idempotency_key=key
+        )
+
+    async def mark_rto(self, awb: str, reason: str = "Customer refused") -> dict[str, Any]:
+        payload = {"reason": reason}
+        key = build_idempotency_key(awb, "mark_rto", payload)
+        return await self._request_with_retry(
+            "POST", f"/v1/shipments/{awb}/rto", json_body=payload, idempotency_key=key
         )

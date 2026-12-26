@@ -5,15 +5,15 @@ from dataclasses import dataclass
 
 # Deterministic pre-LLM opt-out phrases (case-insensitive)
 _OPT_OUT_PATTERNS = [
-    re.compile(r"\bstop\b", re.IGNORECASE),
-    re.compile(r"\bunsubscribe\b", re.IGNORECASE),
-    re.compile(r"\bopt[\s-]?out\b", re.IGNORECASE),
-    re.compile(r"\bband\s*karo\b", re.IGNORECASE),
-    re.compile(r"\bmessage\s*mat\s*karo\b", re.IGNORECASE),
-    re.compile(r"\bmat\s*bhejo\b", re.IGNORECASE),
-    re.compile(r"बंद\s*करो"),
-    re.compile(r"मैसेज\s*मत\s*करो"),
-    re.compile(r"நிறுத்து"),  # Tamil: stop
+    re.compile(r"^stop[.!]?$", re.IGNORECASE),
+    re.compile(r"^stop\s+(?:please|now)[.!]?$", re.IGNORECASE),
+    re.compile(r"^stop\s+(?:all\s+)?(?:messages?|calls?|sms)[.!]?$", re.IGNORECASE),
+    re.compile(r"^stop\s+bhejna\s+band\s+karo[.!]?$", re.IGNORECASE),
+    re.compile(r"^unsubscribe[.!]?$", re.IGNORECASE),
+    re.compile(r"^opt[\s-]?out[.!]?$", re.IGNORECASE),
+    re.compile(r"^(?:band\s*karo|message\s*mat\s*karo|message\s*mat\s*bhejo|mat\s*bhejo)[.!]?$", re.IGNORECASE),
+    re.compile(r"^(?:बंद\s*करो|मैसेज\s*मत\s*करो|मैसेज\s*भेजना\s*बंद\s*करो)[.!]?$"),
+    re.compile(r"^நிறுத்து[.!]?$"),  # Tamil: stop
 ]
 
 # Post-LLM output filter blocking unauthorized brand/financial promises
@@ -41,6 +41,14 @@ class PolicyGuard:
         """Return True if customer requested opt-out (runs before any LLM call)."""
         text = message.strip()
         if not text:
+            return False
+        future_stop = re.compile(
+            r"\b(?:tomorrow|kal|parso|कल|परसों|நாளை)\b",
+            re.IGNORECASE,
+        )
+        if re.search(r"\bstop\b", text, re.IGNORECASE) and future_stop.search(text):
+            return False
+        if ("निरुत्तु" in text or "நிறுத்து" in text) and future_stop.search(text):
             return False
         return any(pattern.search(text) for pattern in _OPT_OUT_PATTERNS)
 

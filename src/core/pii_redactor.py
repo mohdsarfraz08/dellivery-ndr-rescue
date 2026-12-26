@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 
 # Matches Indian mobile numbers (+91, 91, or 10-digit starting with 6-9)
@@ -38,7 +39,10 @@ class PIIRedactor:
         known_address: str | None = None,
     ) -> RedactionResult:
         token_map: dict[str, str] = {}
-        sanitized = text
+        sanitized = unicodedata.normalize("NFKC", text)
+        devanagari = str.maketrans("०१२३४५६७८९", "0123456789")
+        tamil = str.maketrans("௦௧௨௩௪௫௬௭௮௯", "0123456789")
+        sanitized = sanitized.translate(devanagari).translate(tamil)
 
         # 1. Exact known fields from the TMS record first (longest-first avoids partial hits)
         known_fields = [

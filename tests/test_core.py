@@ -426,7 +426,10 @@ def test_reschedule_slot_is_tenant_scoped():
             except FileNotFoundError:
                 pass
 
-
+@pytest.mark.skipif(
+    not os.path.exists("sample_docs/sample_conversations.jsonl"),
+    reason="sample data is not in the repository",
+)
 def test_parser_disabled_eval_score_drops():
     from scripts.eval import run
 

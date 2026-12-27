@@ -184,6 +184,33 @@ _DENY = re.compile(
 )
 
 
+_MONTHS = "jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec"
+_FULL = r"(?:uary|ruary|ch|il|e|y|ust|t|tember|ober|ember)?"
+
+
+def _written_date(text: str, today: date) -> str | None:
+    """Read "01 jan 2027", "jan 1" or "01/01/2027"."""
+    day_first = re.search(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTHS}){_FULL}\b(?:\s+(\d{{4}}))?", text)
+    month_first = re.search(rf"\b({_MONTHS}){_FULL}\s+(\d{{1,2}})(?:st|nd|rd|th)?\b(?:,?\s+(\d{{4}}))?", text)
+    numeric = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b", text)
+    names = _MONTHS.split("|")
+    if day_first:
+        day, month, year = day_first.group(1), names.index(day_first.group(2)) + 1, day_first.group(3)
+    elif month_first:
+        day, month, year = month_first.group(2), names.index(month_first.group(1)) + 1, month_first.group(3)
+    elif numeric:
+        day, month, year = numeric.group(1), int(numeric.group(2)), numeric.group(3)
+    else:
+        return None
+    try:
+        found = date(int(year or today.year), month, int(day))
+        if not year and found < today:
+            found = found.replace(year=today.year + 1)
+    except ValueError:
+        return None
+    return found.isoformat()
+
+
 def extract_rule_based(
     message: str,
     today: date | None = None,
@@ -236,6 +263,11 @@ def extract_rule_based(
             preferred_date = (today_ist + timedelta(days=1)).isoformat()
         elif re.search(r"\btoday\b|आज\b", text):
             preferred_date = today_ist.isoformat()
+    if preferred_date is None:
+        preferred_date = _written_date(text, today or datetime.now(timezone(timedelta(hours=5, minutes=30))).date())
+    # A date on its own is a request for that day.
+    if preferred_date and intent == "unclear":
+        intent = "reschedule"
     slot_match = next((slot for slot in ("morning", "afternoon", "evening") if slot in text), None)
     if slot_match is None:
         if re.search(r"subah|सुबह|morning", text):

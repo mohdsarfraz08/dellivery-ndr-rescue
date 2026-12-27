@@ -100,3 +100,11 @@ dellivery-ndr-rescue/
 ├── .env.example               # Environment variable template
 └── pyproject.toml
 ```
+
+### Note
+
+```Warning
+Hosted on Render's free tier: the first request may take about
+a minute, and demo data resets when the service restarts.
+A production setup would use a persistent database.
+```

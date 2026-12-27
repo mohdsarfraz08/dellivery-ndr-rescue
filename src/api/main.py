@@ -150,6 +150,10 @@ class TakeoverPayload(BaseModel):
     active: bool
 
 
+class AgentMessagePayload(BaseModel):
+    message: str
+
+
 class EvalConversationPayload(BaseModel):
     awb: str
     tms_api_key: str
@@ -188,6 +192,28 @@ def toggle_takeover(ndr_id: str, body: TakeoverPayload) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Case not found")
     storage.set_human_takeover(ndr_id, body.active)
     return {"ndr_id": ndr_id, "human_takeover": body.active}
+
+
+@app.post("/cases/{ndr_id}/messages")
+def add_agent_message(ndr_id: str, body: AgentMessagePayload) -> dict[str, Any]:
+    case = storage.get_case(ndr_id)
+    if not case:
+        raise HTTPException(status_code=404, detail="Case not found")
+    if not case.get("human_takeover"):
+        raise HTTPException(status_code=409, detail="Human takeover is not active")
+
+    message = body.message.strip()
+    if not message:
+        raise HTTPException(status_code=400, detail="Message cannot be empty")
+
+    redacted = redactor.redact(message)
+    storage.add_message(
+        ndr_id,
+        sender="bot",
+        sanitized_text=redacted.sanitized_text,
+        display_text=message,
+    )
+    return {"ndr_id": ndr_id, "sent": True}
 
 
 def _eval_enabled() -> bool:

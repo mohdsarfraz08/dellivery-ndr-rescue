@@ -29,7 +29,91 @@ const stateClass = (state) => ({
   INITIATED: 'state-muted',
 }[state] || 'state-muted')
 
+function CustomerChat() {
+  const [awb, setAwb] = useState('')
+  const [conversationId, setConversationId] = useState('')
+  const [messages, setMessages] = useState([])
+  const [error, setError] = useState('')
+
+  const refresh = useCallback(async (id = conversationId) => {
+    if (!id) return
+    const res = await fetch(`${API_BASE}/api/chat/${id}`)
+    if (res.ok) setMessages((await res.json()).messages)
+  }, [conversationId])
+
+  useEffect(() => {
+    if (!conversationId) return
+    const timer = setInterval(() => refresh(conversationId), 4000)
+    return () => clearInterval(timer)
+  }, [conversationId, refresh])
+
+  const submit = async (event) => {
+    event.preventDefault()
+    const value = awb.trim()
+    if (!value) return
+    setError('')
+    try {
+      if (!conversationId) {
+        const res = await fetch(`${API_BASE}/api/chat/start`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ awb: value }),
+        })
+        if (!res.ok) throw new Error('Could not find that AWB')
+        const data = await res.json()
+        setConversationId(data.conversation_id)
+        setMessages(data.messages)
+      } else {
+        await fetch(`${API_BASE}/api/chat/${conversationId}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: value }),
+        })
+        await refresh(conversationId)
+      }
+      setAwb('')
+    } catch (requestError) {
+      setError(requestError.message)
+    }
+  }
+
+  return (
+    <main className="customer-chat-shell">
+      <section className="customer-chat-card">
+        <header className="customer-chat-header">
+          <div className="login-brand">D</div>
+          <div><h1>Delivery support</h1><p>We will help with your failed delivery</p></div>
+        </header>
+        <div className="customer-chat-messages">
+          {messages.length === 0 ? (
+            <div className="customer-chat-intro"><h2>Start your delivery chat</h2><p>Enter the AWB number shown on your shipment.</p></div>
+          ) : messages.map((message, index) => (
+            <div key={`${message.sender}-${index}`} className={`customer-message ${message.sender === 'customer' ? 'customer' : 'assistant'}`}>
+              {message.text}
+            </div>
+          ))}
+        </div>
+        {error && <div className="customer-chat-error">{error}</div>}
+        <form className="customer-chat-composer" onSubmit={submit}>
+          <input
+            value={awb}
+            onChange={(e) => setAwb(e.target.value)}
+            placeholder={conversationId ? 'Type your reply' : 'Enter your AWB number'}
+          />
+          <button type="submit">{conversationId ? 'Send' : 'Continue'}</button>
+        </form>
+      </section>
+    </main>
+  )
+}
+
 export default function App() {
+  const [authenticated, setAuthenticated] = useState(
+    () => Boolean(sessionStorage.getItem('console_password')),
+  )
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [loginError, setLoginError] = useState('')
   const [kpis, setKpis] = useState(null)
   const [cases, setCases] = useState([])
   const [selectedId, setSelectedId] = useState(null)
@@ -42,10 +126,49 @@ export default function App() {
   const messagesRef = useRef(null)
   const draftRef = useRef(null)
   const hasSelectedCase = useRef(false)
+  const [reasonFilter, setReasonFilter] = useState('All')
+  const [languageFilter, setLanguageFilter] = useState('All')
+
+  const consoleHeaders = () => ({
+    'Content-Type': 'application/json',
+    'X-Admin-Password': sessionStorage.getItem('console_password') || '',
+  })
+
+  const login = async (event) => {
+    event.preventDefault()
+    setLoginError('')
+    try {
+      const res = await fetch(`${API_BASE}/api/admin/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password }),
+      })
+      if (!res.ok) throw new Error('Invalid admin credentials')
+      sessionStorage.setItem('console_password', password)
+      setAuthenticated(true)
+      setPassword('')
+    } catch (error) {
+      setLoginError(error.message)
+    }
+  }
+
+  const logout = () => {
+    sessionStorage.removeItem('console_password')
+    setAuthenticated(false)
+    setDetail(null)
+    setCases([])
+  }
 
   const loadOverview = async () => {
     try {
-      const [kpiRes, caseRes] = await Promise.all([fetch(`${API_BASE}/kpis`), fetch(`${API_BASE}/cases`)])
+      const [kpiRes, caseRes] = await Promise.all([
+        fetch(`${API_BASE}/kpis`, { headers: consoleHeaders() }),
+        fetch(`${API_BASE}/cases`, { headers: consoleHeaders() }),
+      ])
+      if (kpiRes.status === 401 || caseRes.status === 401) {
+        logout()
+        return
+      }
       if (!kpiRes.ok || !caseRes.ok) throw new Error('API unreachable')
       const [kpiData, caseData] = await Promise.all([kpiRes.json(), caseRes.json()])
       setKpis(kpiData)
@@ -60,7 +183,7 @@ export default function App() {
     setSelectedId(ndrId)
     hasSelectedCase.current = true
     setDraft('')
-    const res = await fetch(`${API_BASE}/cases/${ndrId}`)
+    const res = await fetch(`${API_BASE}/cases/${ndrId}`, { headers: consoleHeaders() })
     if (res.ok) setDetail(await res.json())
   }, [])
 
@@ -73,7 +196,7 @@ export default function App() {
     } : current)
     const res = await fetch(`${API_BASE}/cases/${detail.case.ndr_id}/takeover`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: consoleHeaders(),
       body: JSON.stringify({ active: next }),
     })
     if (res.ok) {
@@ -88,10 +211,18 @@ export default function App() {
   }
 
   useEffect(() => {
+    if (!authenticated) return
     let ignore = false
     const fetchOverview = async () => {
       try {
-        const [kpiRes, caseRes] = await Promise.all([fetch(`${API_BASE}/kpis`), fetch(`${API_BASE}/cases`)])
+        const [kpiRes, caseRes] = await Promise.all([
+          fetch(`${API_BASE}/kpis`, { headers: consoleHeaders() }),
+          fetch(`${API_BASE}/cases`, { headers: consoleHeaders() }),
+        ])
+        if (kpiRes.status === 401 || caseRes.status === 401) {
+          logout()
+          return
+        }
         if (!kpiRes.ok || !caseRes.ok) throw new Error('API unreachable')
         const [kpiData, caseData] = await Promise.all([kpiRes.json(), caseRes.json()])
         if (!ignore) {
@@ -107,7 +238,7 @@ export default function App() {
     fetchOverview()
     const timer = setInterval(fetchOverview, 5000)
     return () => { ignore = true; clearInterval(timer) }
-  }, [loadCase])
+  }, [authenticated, loadCase])
 
   useEffect(() => {
     if (messagesRef.current) {
@@ -127,7 +258,10 @@ export default function App() {
       || (filter === 'Escalated' && c.state === 'ESCALATED')
       || (filter === 'Rescued' && c.state === 'RESCUED')
       || (filter === 'Human' && c.human_takeover)
-    return matchesQuery && matchesFilter
+    const matchesReason = reasonFilter === 'All' || c.reason_code === reasonFilter
+    const matchesLanguage = languageFilter === 'All'
+      || (c.language || 'auto').toLowerCase() === languageFilter.toLowerCase()
+    return matchesQuery && matchesFilter && matchesReason && matchesLanguage
   })
 
   const sendDraft = async (event) => {
@@ -136,7 +270,7 @@ export default function App() {
     const message = draft.trim()
     const res = await fetch(`${API_BASE}/cases/${detail.case.ndr_id}/messages`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: consoleHeaders(),
       body: JSON.stringify({ message }),
     })
     if (res.ok) {
@@ -147,6 +281,26 @@ export default function App() {
     }
   }
 
+  if (window.location.pathname === '/chat') {
+    return <CustomerChat />
+  }
+
+  if (!authenticated) {
+    return (
+      <main className="login-shell">
+        <form className="login-card" onSubmit={login}>
+          <div className="login-brand">D</div>
+          <p className="eyebrow">Gurugram Ops Desk</p>
+          <h1>Sign in to console</h1>
+          <label>Username<input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" /></label>
+          <label>Password<input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" /></label>
+          {loginError && <div className="login-error">{loginError}</div>}
+          <button type="submit">Sign in</button>
+        </form>
+      </main>
+    )
+  }
+
   return (
     <div className="app-shell">
       <aside className="case-panel">
@@ -155,7 +309,10 @@ export default function App() {
             <p className="eyebrow">Support inbox</p>
             <h1>Conversations</h1>
           </div>
-          <button className="icon-button" onClick={loadOverview} title="Refresh"><Icon name="refresh" /></button>
+          <div className="header-actions">
+            <button className="icon-button" onClick={loadOverview} title="Refresh"><Icon name="refresh" /></button>
+            <button className="logout-button" onClick={logout}>Logout</button>
+          </div>
         </div>
 
         <label className="search-box">
@@ -170,6 +327,20 @@ export default function App() {
               {name === 'All' && <span>{cases.length}</span>}
             </button>
           ))}
+        </div>
+        <div className="advanced-filters">
+          <select value={reasonFilter} onChange={(e) => setReasonFilter(e.target.value)} aria-label="Filter by reason">
+            <option value="All">All reasons</option>
+            {[...new Set(cases.map((c) => c.reason_code).filter(Boolean))].sort().map((reason) => (
+              <option key={reason} value={reason}>{reason.replaceAll('_', ' ')}</option>
+            ))}
+          </select>
+          <select value={languageFilter} onChange={(e) => setLanguageFilter(e.target.value)} aria-label="Filter by language">
+            <option value="All">All languages</option>
+            {[...new Set(cases.map((c) => c.language || 'auto').filter(Boolean))].sort().map((language) => (
+              <option key={language} value={language}>{language}</option>
+            ))}
+          </select>
         </div>
 
         {error && <div className="error-banner">{error}</div>}
@@ -206,6 +377,7 @@ export default function App() {
           <div><span>Rescued</span><strong>{kpis?.rescued ?? 0}</strong></div>
           <div><span>Escalated</span><strong>{kpis?.escalated ?? 0}</strong></div>
           <div><span>Rescue rate</span><strong>{kpis?.rescue_rate_pct ?? 0}%</strong></div>
+          <div><span>Avg. resolve</span><strong>{kpis?.avg_resolve_minutes ?? 0}m</strong></div>
         </section>
         {!detail ? (
           <div className="chat-empty">
@@ -295,6 +467,20 @@ export default function App() {
               <div><span>Language</span><strong>{detail.case.language || 'Auto'}</strong></div>
               <div><span>Status</span><strong className={stateClass(detail.case.state)}>{detail.case.state?.replaceAll('_', ' ')}</strong></div>
               <div><span>Reason</span><strong>{detail.case.reason_code?.replaceAll('_', ' ')}</strong></div>
+            </div>
+
+            <div className="context-section timeline-section">
+              <h4>Shipment timeline</h4>
+              {detail.messages.map((message) => (
+                <div className="timeline-row" key={message.id}>
+                  <span className={`timeline-dot ${message.sender}`} />
+                  <div>
+                    <strong>{message.sender === 'agent' ? 'Support agent' : message.sender === 'bot' ? 'Dellivery assistant' : 'Customer'}</strong>
+                    <p>{message.display_text}</p>
+                    {message.created_at && <time>{message.created_at}</time>}
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
 

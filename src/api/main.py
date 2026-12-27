@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -79,7 +79,14 @@ app = FastAPI(title="Dellivery NDR Rescue API", version="0.1.0", lifespan=lifesp
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[origin.strip() for origin in os.getenv("CORS_ORIGINS", "*").split(",") if origin.strip()],
+    allow_origins=[
+        origin.strip()
+        for origin in os.getenv(
+            "CORS_ORIGINS",
+            "http://localhost:5173,http://127.0.0.1:5173",
+        ).split(",")
+        if origin.strip()
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -156,6 +163,17 @@ class AgentMessagePayload(BaseModel):
     message: str
 
 
+class AdminLoginPayload(BaseModel):
+    username: str
+    password: str
+
+
+def _require_console_auth(x_admin_password: str | None = Header(default=None)) -> None:
+    configured_password = os.getenv("CONSOLE_PASSWORD", "ndr-admin")
+    if x_admin_password != configured_password:
+        raise HTTPException(status_code=401, detail="Admin authentication required")
+
+
 class EvalConversationPayload(BaseModel):
     awb: str
     tms_api_key: str
@@ -169,18 +187,36 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.post("/api/admin/login")
+def admin_login(payload: AdminLoginPayload) -> dict[str, Any]:
+    username = os.getenv("CONSOLE_USERNAME", "admin")
+    password = os.getenv("CONSOLE_PASSWORD", "ndr-admin")
+    if payload.username != username or payload.password != password:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    return {"authenticated": True}
+
+
 @app.get("/kpis")
-def get_kpis() -> dict[str, Any]:
+def get_kpis(x_admin_password: str | None = Header(default=None)) -> dict[str, Any]:
+    _require_console_auth(x_admin_password)
     return storage.get_kpis()
 
 
 @app.get("/cases")
-def list_cases(limit: int = 100) -> list[dict[str, Any]]:
+def list_cases(
+    limit: int = 100,
+    x_admin_password: str | None = Header(default=None),
+) -> list[dict[str, Any]]:
+    _require_console_auth(x_admin_password)
     return storage.list_cases(limit=limit)
 
 
 @app.get("/cases/{ndr_id}")
-def get_case_detail(ndr_id: str) -> dict[str, Any]:
+def get_case_detail(
+    ndr_id: str,
+    x_admin_password: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _require_console_auth(x_admin_password)
     case = storage.get_case(ndr_id)
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
@@ -188,7 +224,12 @@ def get_case_detail(ndr_id: str) -> dict[str, Any]:
 
 
 @app.post("/cases/{ndr_id}/takeover")
-def toggle_takeover(ndr_id: str, body: TakeoverPayload) -> dict[str, Any]:
+def toggle_takeover(
+    ndr_id: str,
+    body: TakeoverPayload,
+    x_admin_password: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _require_console_auth(x_admin_password)
     case = storage.get_case(ndr_id)
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
@@ -197,7 +238,12 @@ def toggle_takeover(ndr_id: str, body: TakeoverPayload) -> dict[str, Any]:
 
 
 @app.post("/cases/{ndr_id}/messages")
-def add_agent_message(ndr_id: str, body: AgentMessagePayload) -> dict[str, Any]:
+def add_agent_message(
+    ndr_id: str,
+    body: AgentMessagePayload,
+    x_admin_password: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _require_console_auth(x_admin_password)
     case = storage.get_case(ndr_id)
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")

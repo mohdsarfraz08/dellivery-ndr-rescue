@@ -366,6 +366,16 @@ class Storage:
             counts = {r["state"]: r["cnt"] for r in rows}
             total = sum(counts.values())
             rescued = counts.get("RESCUED", 0)
+            resolved_row = conn.execute(
+                """
+                SELECT AVG(
+                    (julianday(updated_at) - julianday(created_at)) * 1440
+                ) AS avg_minutes
+                FROM ndr_cases
+                WHERE state IN ('RESCUED', 'RTO', 'OPTED_OUT', 'ESCALATED')
+                """
+            ).fetchone()
+            avg_resolve_minutes = round(float(resolved_row["avg_minutes"] or 0), 1)
             return {
                 "total_cases": total,
                 "rescued": rescued,
@@ -376,4 +386,7 @@ class Storage:
                 + counts.get("AWAITING_INPUT", 0)
                 + counts.get("VALIDATING", 0),
                 "rescue_rate_pct": round((rescued / total) * 100, 1) if total else 0.0,
+                "contacted": total,
+                "avg_resolve_minutes": avg_resolve_minutes,
+                "cost_per_rescued_inr": 0.0,
             }

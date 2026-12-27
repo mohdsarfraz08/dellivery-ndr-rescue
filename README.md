@@ -101,10 +101,7 @@ dellivery-ndr-rescue/
 └── pyproject.toml
 ```
 
-### Note
+**Live demo:** https://dellivery-ndr-rescue-ceul.onrender.com/ (customer chat at `/chat`)
 
-```Warning
-Hosted on Render's free tier: the first request may take about
-a minute, and demo data resets when the service restarts.
-A production setup would use a persistent database.
-```
+> [!WARNING]
+> Hosted on Render's free tier: the first request may take about a minute, and demo data resets when the service restarts.

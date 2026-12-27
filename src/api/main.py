@@ -15,12 +15,14 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from adapters.llm_client import GeminiIntentExtractor, extract_rule_based, parse_address
 from adapters.poller import NDRPoller
 from adapters.tms_client import TMSClient
+from api.replies import language_of, localize
 from core.outbox_worker import OutboxWorker
 from core.pii_redactor import PIIRedactor
 from core.policy_guard import PolicyGuard
@@ -209,7 +211,7 @@ def add_agent_message(ndr_id: str, body: AgentMessagePayload) -> dict[str, Any]:
     redacted = redactor.redact(message)
     storage.add_message(
         ndr_id,
-        sender="bot",
+        sender="agent",
         sanitized_text=redacted.sanitized_text,
         display_text=message,
     )
@@ -220,11 +222,7 @@ def _eval_enabled() -> bool:
     return os.getenv("EVAL_ENDPOINTS_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
 
 
-@app.post("/api/eval/conversations")
-async def create_eval_conversation(payload: EvalConversationPayload) -> dict[str, Any]:
-    if not _eval_enabled():
-        raise HTTPException(status_code=404, detail="Not found")
-
+async def _create_conversation(payload: EvalConversationPayload) -> dict[str, Any]:
     client = TMSClient(
         os.getenv("TMS_BASE_URL", "https://d2fx6o52qv8n2b.cloudfront.net"),
         payload.tms_api_key,
@@ -269,10 +267,7 @@ async def create_eval_conversation(payload: EvalConversationPayload) -> dict[str
     return {"conversation_id": conversation_id, "messages": [{"text": opening}]}
 
 
-@app.post("/api/eval/conversations/{conversation_id}/messages")
-async def send_eval_message(conversation_id: str, payload: EvalMessagePayload) -> dict[str, Any]:
-    if not _eval_enabled():
-        raise HTTPException(status_code=404, detail="Not found")
+async def _send_message(conversation_id: str, payload: EvalMessagePayload) -> dict[str, Any]:
     case = storage.get_case(conversation_id)
     if not case:
         raise HTTPException(status_code=404, detail="Conversation not found")
@@ -281,9 +276,11 @@ async def send_eval_message(conversation_id: str, payload: EvalMessagePayload) -
         raise HTTPException(status_code=404, detail="TMS session not found")
 
     text = payload.text
+    earlier = [m["display_text"] for m in storage.get_messages(conversation_id) if m["sender"] == "customer"]
+    lang = language_of(text, earlier)
     if PolicyGuard.is_opt_out(text):
         storage.update_case_state(conversation_id, State.OPTED_OUT.value)
-        reply = _REPLY_TEMPLATES["opt_out_confirmed"]
+        reply = localize("opt_out_confirmed", None, lang) or _REPLY_TEMPLATES["opt_out_confirmed"]
         storage.add_message(conversation_id, "customer", text, text)
         storage.add_message(conversation_id, "bot", reply, reply)
         phone = str(case.get("customer_phone") or "")
@@ -292,6 +289,10 @@ async def send_eval_message(conversation_id: str, payload: EvalMessagePayload) -
         if case.get("awb"):
             await client.opt_out(str(case["awb"]))
         return {"messages": [{"text": reply}]}
+
+    if case.get("human_takeover"):
+        storage.add_message(conversation_id, "customer", redactor.redact(text).sanitized_text, text)
+        return {"messages": []}
 
     if case["state"] in {State.RESCUED.value, State.RTO.value, State.OPTED_OUT.value}:
         return {"messages": [{"text": "This shipment has already been resolved."}]}
@@ -423,10 +424,52 @@ async def send_eval_message(conversation_id: str, payload: EvalMessagePayload) -
         pending_action=ctx.pending_action,
         clear_pending_action=ctx.pending_action is None,
     )
-    raw_reply = _reply_text(transition.reply_key, ctx.pending_action)
+    raw_reply = localize(transition.reply_key, ctx.pending_action, lang) or _reply_text(
+        transition.reply_key, ctx.pending_action
+    )
     log_text = _REPLY_TEMPLATES.get(transition.reply_key, _REPLY_TEMPLATES["safe_fallback"])
     storage.add_message(conversation_id, "bot", log_text, raw_reply)
     return {"messages": [{"text": raw_reply}]}
+
+
+@app.post("/api/eval/conversations")
+async def create_eval_conversation(payload: EvalConversationPayload) -> dict[str, Any]:
+    if not _eval_enabled():
+        raise HTTPException(status_code=404, detail="Not found")
+    return await _create_conversation(payload)
+
+
+@app.post("/api/eval/conversations/{conversation_id}/messages")
+async def send_eval_message(conversation_id: str, payload: EvalMessagePayload) -> dict[str, Any]:
+    if not _eval_enabled():
+        raise HTTPException(status_code=404, detail="Not found")
+    return await _send_message(conversation_id, payload)
+
+
+class ChatStartPayload(BaseModel):
+    awb: str
+
+
+@app.get("/chat")
+def chat_page() -> FileResponse:
+    return FileResponse(Path(__file__).with_name("chat.html"))
+
+
+@app.post("/api/chat/start")
+async def start_chat(payload: ChatStartPayload) -> dict[str, Any]:
+    key = os.getenv("TMS_API_KEY", "")
+    return await _create_conversation(EvalConversationPayload(awb=payload.awb, tms_api_key=key))
+
+
+@app.post("/api/chat/{conversation_id}/messages")
+async def chat_message(conversation_id: str, payload: EvalMessagePayload) -> dict[str, Any]:
+    return await _send_message(conversation_id, payload)
+
+
+@app.get("/api/chat/{conversation_id}")
+def chat_history(conversation_id: str) -> dict[str, Any]:
+    rows = storage.get_messages(conversation_id)
+    return {"messages": [{"sender": m["sender"], "text": m["display_text"]} for m in rows]}
 
 
 @app.post("/webhook/chat")

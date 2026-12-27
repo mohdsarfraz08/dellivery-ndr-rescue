@@ -1,0 +1,13 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Delivery support chat</title>
+<style>body{font:16px system-ui;max-width:520px;margin:auto;padding:12px}#log{height:65vh;overflow:auto;border:1px solid #ccc;border-radius:8px;padding:8px}p{padding:8px 12px;border-radius:10px;background:#eee;color:#111;width:fit-content;max-width:85%}p.me{margin-left:auto;background:#cfe8ff}form{display:flex;gap:8px;margin-top:8px}input{flex:1;padding:10px}</style>
+<h3>Delivery support</h3><div id="log"></div>
+<form id="f"><input id="t" placeholder="Enter your AWB number" autocomplete="off"><button>Send</button></form>
+<script>
+let id=null,seen=0;const log=document.getElementById('log'),t=document.getElementById('t')
+function show(text,me){const p=document.createElement('p');p.textContent=text;if(me)p.className='me';log.appendChild(p);log.scrollTop=log.scrollHeight}
+async function call(url,body){const r=await fetch(url,body&&{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});if(!r.ok)throw 0;return r.json()}
+async function refresh(){if(!id)return;const m=(await call('/api/chat/'+id)).messages;m.slice(seen).forEach(x=>show(x.text,x.sender==='customer'));seen=m.length}
+document.getElementById('f').onsubmit=async e=>{e.preventDefault();const v=t.value.trim();if(!v)return;t.value=''
+try{if(!id){id=(await call('/api/chat/start',{awb:v})).conversation_id;t.placeholder='Type your message'}else await call('/api/chat/'+id+'/messages',{text:v});await refresh()}catch{show('Something went wrong. Please check and try again.')}}
+setInterval(()=>refresh().catch(()=>{}),4000)
+</script>

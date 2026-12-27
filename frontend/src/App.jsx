@@ -234,21 +234,20 @@ export default function App() {
                 >
                   {detail.case.human_takeover ? 'Resume bot' : 'Human takeover'}
                 </button>
-                <button className="icon-button" title="More options"><Icon name="dots" /></button>
               </div>
             </header>
 
             <div className="messages" ref={messagesRef}>
               <div className="date-divider"><span>Current conversation</span></div>
               {detail.messages.map((m) => (
-                <div key={m.id} className={`message-row ${m.sender === 'bot' ? 'outgoing' : 'incoming'}`}>
-                  {m.sender !== 'bot' && <div className="message-avatar">{(detail.case.customer_name || 'C').charAt(0).toUpperCase()}</div>}
+                <div key={m.id} className={`message-row ${m.sender !== 'customer' ? 'outgoing' : 'incoming'}`}>
+                  {m.sender === 'customer' && <div className="message-avatar">{(detail.case.customer_name || 'C').charAt(0).toUpperCase()}</div>}
                   <div className="message-wrap">
                     <div className="message-bubble">
                       {showSanitized ? m.sanitized_text : m.display_text}
                     </div>
                     <div className="message-meta">
-                      {m.sender === 'bot' ? 'Dellivery assistant' : 'Customer'}
+                      {{ bot: 'Dellivery assistant', agent: 'Support agent' }[m.sender] || 'Customer'}
                       {showSanitized && <span> · redacted</span>}
                     </div>
                   </div>
@@ -257,9 +256,6 @@ export default function App() {
             </div>
 
             <form className="composer" onSubmit={sendDraft}>
-              <button type="button" className="composer-icon" title="Attach file" disabled={!detail.case.human_takeover}>
-                <Icon name="paperclip" />
-              </button>
               <input
                 ref={draftRef}
                 value={draft}
@@ -279,7 +275,6 @@ export default function App() {
         <aside className="context-panel">
           <div className="context-header">
             <h3>Case details</h3>
-            <button className="icon-button" title="More options"><Icon name="dots" /></button>
           </div>
           <div className="customer-card">
             <div className="case-avatar profile">{(detail.case.customer_name || 'C').charAt(0).toUpperCase()}</div>
